@@ -1,0 +1,288 @@
+def ur7e_admittance_control():
+  server_ip = "192.168.56.10"
+  server_port = 50002
+  socket_name = "joint_angle_socket"
+
+  connected = False
+  while connected == False:
+    connected = socket_open(server_ip, server_port, socket_name)
+    if connected == False:
+      sleep(1.0)
+    end
+  end
+
+  socket_send_line("STATUS,CONNECTED", socket_name)
+
+  sample_frequency = 400.0
+  sample_period = 1.0 / sample_frequency
+  calibration_duration = 5.0
+
+  force_deadband = 3
+  force_smoothband = 1.0
+
+  scale_mass = 1.5
+  scale_damping = 1.5
+
+  admittance_mass_x = 8.0 / scale_mass
+  admittance_mass_y = 8.0 / scale_mass
+  admittance_mass_z = 8.0 / scale_mass
+  admittance_damping_x = 140.0 / scale_damping
+  admittance_damping_y = 140.0 / scale_damping
+  admittance_damping_z = 140.0 / scale_damping
+
+  max_command_linear_speed = 0.8
+  max_admittance_displacement = 0.8
+  tcp_speed_limit = 0.85
+  stop_acceleration = 0.25
+  servo_lookahead_time = 0.1
+  servo_gain = 300
+  return_acceleration = 0.5
+  return_velocity = 0.25
+
+  initial_q = get_actual_joint_positions()
+  initial_tcp_pose = get_actual_tcp_pose()
+
+  msg = str_cat("INIT,", to_str(initial_q[0]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[1]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[2]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[3]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[4]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[5]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[0]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[1]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[2]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[3]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[4]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[5]))
+  msg = str_cat(msg, ",0,0,0,0,0,0,0,0,0,0,0,0")
+  socket_send_line(msg, socket_name)
+
+  zero_ftsensor()
+  sleep(0.2)
+  socket_send_line("STATUS,CALIBRATING", socket_name)
+
+  offset_fx = 0.0
+  offset_fy = 0.0
+  offset_fz = 0.0
+  offset_tx = 0.0
+  offset_ty = 0.0
+  offset_tz = 0.0
+  sample_count = 0
+  calibration_steps = floor(calibration_duration / sample_period)
+  while sample_count < calibration_steps:
+    raw_wrench = get_tcp_force()
+    offset_fx = offset_fx + raw_wrench[0]
+    offset_fy = offset_fy + raw_wrench[1]
+    offset_fz = offset_fz + raw_wrench[2]
+    offset_tx = offset_tx + raw_wrench[3]
+    offset_ty = offset_ty + raw_wrench[4]
+    offset_tz = offset_tz + raw_wrench[5]
+    sample_count = sample_count + 1
+    sleep(sample_period)
+  end
+
+  offset_fx = offset_fx / sample_count
+  offset_fy = offset_fy / sample_count
+  offset_fz = offset_fz / sample_count
+  offset_tx = offset_tx / sample_count
+  offset_ty = offset_ty / sample_count
+  offset_tz = offset_tz / sample_count
+  socket_send_line("STATUS,CALIBRATION_DONE", socket_name)
+
+  dxe_x = 0.0
+  dxe_y = 0.0
+  dxe_z = 0.0
+  xe_x = 0.0
+  xe_y = 0.0
+  xe_z = 0.0
+  ddxe_x = 0.0
+  ddxe_y = 0.0
+  ddxe_z = 0.0
+  next_dxe_x = 0.0
+  next_dxe_y = 0.0
+  next_dxe_z = 0.0
+  next_xe_x = 0.0
+  next_xe_y = 0.0
+  next_xe_z = 0.0
+
+  keep_running = True
+  while keep_running:
+    q = get_actual_joint_positions()
+    tcp_pose = get_actual_tcp_pose()
+    raw_wrench = get_tcp_force()
+
+    fx = raw_wrench[0] - offset_fx
+    fy = raw_wrench[1] - offset_fy
+    fz = raw_wrench[2] - offset_fz
+    tx = raw_wrench[3] - offset_tx
+    ty = raw_wrench[4] - offset_ty
+    tz = raw_wrench[5] - offset_tz
+
+    gain_x = 0.0
+    abs_fx = norm(fx)
+    if abs_fx > force_deadband:
+      if abs_fx > force_deadband + force_smoothband:
+        gain_x = (abs_fx - force_deadband - force_smoothband * 0.5) / abs_fx
+      else:
+        smooth_x = abs_fx - force_deadband
+        gain_x = (0.5 * smooth_x * smooth_x / force_smoothband) / abs_fx
+      end
+    end
+
+    gain_y = 0.0
+    abs_fy = norm(fy)
+    if abs_fy > force_deadband:
+      if abs_fy > force_deadband + force_smoothband:
+        gain_y = (abs_fy - force_deadband - force_smoothband * 0.5) / abs_fy
+      else:
+        smooth_y = abs_fy - force_deadband
+        gain_y = (0.5 * smooth_y * smooth_y / force_smoothband) / abs_fy
+      end
+    end
+
+    gain_z = 0.0
+    abs_fz = norm(fz)
+    if abs_fz > force_deadband:
+      if abs_fz > force_deadband + force_smoothband:
+        gain_z = (abs_fz - force_deadband - force_smoothband * 0.5) / abs_fz
+      else:
+        smooth_z = abs_fz - force_deadband
+        gain_z = (0.5 * smooth_z * smooth_z / force_smoothband) / abs_fz
+      end
+    end
+
+    control_fx = gain_x * fx
+    control_fy = gain_y * fy
+    control_fz = gain_z * fz
+
+    ddxe_x = (control_fx - admittance_damping_x * dxe_x) / admittance_mass_x
+    ddxe_y = (control_fy - admittance_damping_y * dxe_y) / admittance_mass_y
+    ddxe_z = (control_fz - admittance_damping_z * dxe_z) / admittance_mass_z
+
+    next_dxe_x = dxe_x + ddxe_x * sample_period
+    next_dxe_y = dxe_y + ddxe_y * sample_period
+    next_dxe_z = dxe_z + ddxe_z * sample_period
+
+    command_speed = sqrt(next_dxe_x * next_dxe_x + next_dxe_y * next_dxe_y + next_dxe_z * next_dxe_z)
+    if command_speed > max_command_linear_speed:
+      tcp_speed = get_actual_tcp_speed()
+      tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
+      stopj(stop_acceleration)
+      err = str_cat("ERROR,ADMITTANCE_SPEED_LIMIT,", to_str(command_speed))
+      err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+      err = str_cat(err, to_str(tcp_linear_speed))
+      socket_send_line(err, socket_name)
+      keep_running = False
+    else:
+      next_xe_x = xe_x + next_dxe_x * sample_period
+      next_xe_y = xe_y + next_dxe_y * sample_period
+      next_xe_z = xe_z + next_dxe_z * sample_period
+
+      command_displacement = sqrt(next_xe_x * next_xe_x + next_xe_y * next_xe_y + next_xe_z * next_xe_z)
+      if command_displacement > max_admittance_displacement:
+        stopj(stop_acceleration)
+        err = str_cat("ERROR,ADMITTANCE_DISPLACEMENT_LIMIT,", to_str(command_displacement))
+        socket_send_line(err, socket_name)
+        keep_running = False
+      else:
+        dxe_x = next_dxe_x
+        dxe_y = next_dxe_y
+        dxe_z = next_dxe_z
+        xe_x = next_xe_x
+        xe_y = next_xe_y
+        xe_z = next_xe_z
+
+        target_tcp_pose = p[initial_tcp_pose[0] + xe_x, initial_tcp_pose[1] + xe_y, initial_tcp_pose[2] + xe_z, initial_tcp_pose[3], initial_tcp_pose[4], initial_tcp_pose[5]]
+        target_q = get_inverse_kin(target_tcp_pose, q)
+
+        tcp_speed = get_actual_tcp_speed()
+        tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
+        if tcp_linear_speed > tcp_speed_limit:
+          stopj(stop_acceleration)
+          err = str_cat("ERROR,TCP_SPEED_LIMIT,", to_str(tcp_linear_speed))
+          socket_send_line(err, socket_name)
+          keep_running = False
+        else:
+          servoj(target_q, a = 0, v = 0, t = sample_period, lookahead_time = servo_lookahead_time, gain = servo_gain)
+
+          msg = str_cat("DATA,", to_str(q[0]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(q[1]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(q[2]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(q[3]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(q[4]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(q[5]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[0]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[1]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[2]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[3]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[4]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tcp_pose[5]))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(fx))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(fy))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(fz))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tx))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(ty))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(tz))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_fx))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_fy))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_fz))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_tx))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_ty))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(offset_tz))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(control_fx))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(control_fy))
+          msg = str_cat(msg, ",")
+          msg = str_cat(msg, to_str(control_fz))
+
+          ok = socket_send_line(msg, socket_name)
+          if ok == False:
+            stopj(stop_acceleration)
+            keep_running = False
+          end
+        end
+      end
+    end
+  end
+
+  sleep(2.0)
+  movej(initial_q, a = return_acceleration, v = return_velocity)
+  socket_close(socket_name)
+end
+
+ur7e_admittance_control()

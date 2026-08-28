@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+logs/
+*.log
+
+# Training outputs
+checkpoints/
+checkpoint/
+outputs/
+runs/
+wandb/
+
+# Model weights
+*.pth
+*.pt
+*.ckpt
+*.onnx
+
+# Temporary files
+*.tmp
+*.swp
+.DS_Store
+
+# ROS build outputs
+build/
+install/
+log/

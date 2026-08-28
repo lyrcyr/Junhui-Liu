@@ -1,0 +1,10 @@
+def ur7e_socket_probe():
+  socket_name = "probe_socket"
+  connected = socket_open("192.168.56.10", 50002, socket_name)
+  if connected:
+    socket_send_line("STATUS,PROBE_CONNECTED", socket_name)
+    socket_close(socket_name)
+  end
+end
+
+ur7e_socket_probe()
