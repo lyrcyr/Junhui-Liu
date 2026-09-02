@@ -1,0 +1,82 @@
+project:
+  name: robot_goal_diffusion_module3_smoke
+  seed: 20
+
+data:
+  raw_root: ../goal_inference_module2/data/raw_admittance
+  cache_root: data/cache_smoke
+  processed_root: data/processed_smoke
+  train_manifest: null
+  val_manifest: null
+  test_manifest: null
+  log_pattern: target_*/segment_*.txt
+  goal_file: ../goal_inference_module2/data/raw_admittance/goal_coordinates.json
+  sample_rate: 100
+  hist_len: 20
+  pred_len: 12
+  traj_dim: 3
+  stride_steps: 20
+  batch_size: 8
+  num_workers: 0
+  max_demos_per_split: 2
+  max_samples_per_split: 32
+  allow_synthetic_if_missing: true
+  split_ratios:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  time_column: time_s_ms
+  tcp_columns: [tcp_x_m, tcp_y_m, tcp_z_m]
+
+model:
+  input_mode: delta_x_goal_relative_per_timestep
+  input_dim: 6
+  tcn_feature_dim: 16
+  condition_dim: 320
+  down_dims: [16, 32]
+  diffusion_step_embed_dim: 32
+  kernel_size: 3
+  n_groups: 4
+  cond_predict_scale: true
+
+diffusion:
+  num_train_timesteps: 8
+  beta_schedule: squared_cosine
+  prediction_type: x0
+  cosine_s: 0.008
+  max_beta: 0.999
+
+normalization:
+  mode: std_only
+  eps: 1.0e-8
+
+training:
+  epochs: 1
+  optimizer: adamw
+  learning_rate: 2.0e-4
+  weight_decay: 1.0e-6
+  save_every: 1
+  device: cpu
+
+loss:
+  type: mse
+
+inference:
+  sampler: ddim
+  ddim_steps: 1
+  eta: 0.0
+
+eval:
+  batch_size: 8
+  max_batches: 2
+  near_threshold_m: 0.10
+  middle_threshold_m: 0.30
+  num_visualizations: 3
+  ddim_steps: [1]
+
+paths:
+  checkpoints: outputs/checkpoints_smoke
+  logs: outputs/logs_smoke
+  eval: outputs/eval_smoke
+  figures: outputs/figures_smoke
+

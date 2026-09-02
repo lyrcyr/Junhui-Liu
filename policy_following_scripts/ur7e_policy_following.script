@@ -13,19 +13,19 @@ def ur7e_policy_following():
 
   socket_send_line("STATUS,CONNECTED", socket_name)
 
-  sample_frequency = 500.0
+  sample_frequency = 400.0
   sample_period = 1.0 / sample_frequency
-  calibration_duration = 5.0
+  calibration_duration = 3.0
 
   force_deadband = 3
   force_smoothband = 1.0
 
-  max_command_linear_speed = 0.8
+  max_command_linear_speed = 1.0
   max_command_displacement = 0.8
-  tcp_speed_limit = 0.85
+  tcp_speed_limit = 1.0
   stop_acceleration = 0.25
-  servo_lookahead_time = 0.03
-  servo_gain = 1400
+  servo_lookahead_time = 0.1
+  servo_gain = 300
   return_acceleration = 0.5
   return_velocity = 0.25
 
@@ -99,6 +99,9 @@ def ur7e_policy_following():
   global safety_stop = False
   global safety_code = 0
   global safety_value = 0.0
+  global safety_actual_tcp_speed = 0.0
+  global safety_limit = 1.0
+  global safety_error_speed = 0.0
   missed_command_count = 0
   max_missed_commands = 25
   command_read_timeout = 0.001
@@ -120,10 +123,15 @@ def ur7e_policy_following():
       command_displacement = sqrt(local_target_dx * local_target_dx + local_target_dy * local_target_dy + local_target_dz * local_target_dz)
 
       if command_speed > max_command_linear_speed:
+        tcp_speed = get_actual_tcp_speed()
+        tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
         stopj(stop_acceleration)
         global safety_stop = True
         global safety_code = 1
         global safety_value = command_speed
+        global safety_actual_tcp_speed = tcp_linear_speed
+        global safety_limit = max_command_linear_speed
+        global safety_error_speed = command_speed - max_command_linear_speed
         global keep_running = False
       elif command_displacement > max_command_displacement:
         stopj(stop_acceleration)
@@ -139,6 +147,9 @@ def ur7e_policy_following():
           global safety_stop = True
           global safety_code = 3
           global safety_value = tcp_linear_speed
+          global safety_actual_tcp_speed = tcp_linear_speed
+          global safety_limit = tcp_speed_limit
+          global safety_error_speed = tcp_linear_speed - tcp_speed_limit
           global keep_running = False
         else:
           target_tcp_pose = p[initial_tcp_pose[0] + local_target_dx, initial_tcp_pose[1] + local_target_dy, initial_tcp_pose[2] + local_target_dz, initial_tcp_pose[3], initial_tcp_pose[4], initial_tcp_pose[5]]
@@ -310,12 +321,24 @@ def ur7e_policy_following():
   if safety_stop:
     if safety_code == 1:
       err = str_cat("ERROR,POLICY_DELTA_SPEED_LIMIT,", to_str(safety_value))
+      err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+      err = str_cat(err, to_str(safety_actual_tcp_speed))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(safety_limit))
+      err = str_cat(err, ",ERROR_SPEED,")
+      err = str_cat(err, to_str(safety_error_speed))
       socket_send_line(err, socket_name)
     elif safety_code == 2:
       err = str_cat("ERROR,POLICY_DISPLACEMENT_LIMIT,", to_str(safety_value))
       socket_send_line(err, socket_name)
     elif safety_code == 3:
       err = str_cat("ERROR,TCP_SPEED_LIMIT,", to_str(safety_value))
+      err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+      err = str_cat(err, to_str(safety_actual_tcp_speed))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(safety_limit))
+      err = str_cat(err, ",ERROR_SPEED,")
+      err = str_cat(err, to_str(safety_error_speed))
       socket_send_line(err, socket_name)
     end
   end

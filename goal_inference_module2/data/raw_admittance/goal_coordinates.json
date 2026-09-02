@@ -1,0 +1,56 @@
+{
+  "coordinate_frame": "base",
+  "coordinate_source": "mean_of_segment_endpoints",
+  "units": "m",
+  "generated_from": "goal_inference_module2/data/raw_admittance",
+  "goals": [
+    {
+      "goal_id": "target_20260828_195610",
+      "source_dir": "target_20260828_195610",
+      "num_segments": 35,
+      "samples_total": 191315,
+      "position_xyz_m": [
+        0.389842,
+        -0.181493057,
+        0.060732
+      ],
+      "endpoint_std_xyz_m": [
+        0.007530244,
+        0.004727333,
+        0.00831586
+      ]
+    },
+    {
+      "goal_id": "target_20260828_202030",
+      "source_dir": "target_20260828_202030",
+      "num_segments": 29,
+      "samples_total": 162170,
+      "position_xyz_m": [
+        0.38646069,
+        0.103086897,
+        0.069517828
+      ],
+      "endpoint_std_xyz_m": [
+        0.00494993,
+        0.005805427,
+        0.012247225
+      ]
+    },
+    {
+      "goal_id": "target_20260828_204253",
+      "source_dir": "target_20260828_204253",
+      "num_segments": 32,
+      "samples_total": 170493,
+      "position_xyz_m": [
+        0.498292906,
+        0.005420219,
+        0.074507094
+      ],
+      "endpoint_std_xyz_m": [
+        0.042799315,
+        0.028241606,
+        0.082040419
+      ]
+    }
+  ]
+}

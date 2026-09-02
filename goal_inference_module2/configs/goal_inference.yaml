@@ -1,0 +1,135 @@
+project:
+  name: goal_inference_v1
+  seed: 20
+
+module1:
+  config_path: ../intent_diffusion_xPrediction/configs/default.yaml
+  checkpoint_path: null
+  freeze: true
+
+goal_data:
+  raw_root: data/raw_admittance
+  cache_root: outputs/goal_dataset_cache
+  train_manifest: null
+  val_manifest: null
+  test_manifest: null
+  split_ratios:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  module1_inference_seed: 42
+
+admittance_data:
+  log_pattern: target_*/segment_*.txt
+  sample_rate_hz: 100.0
+  force_columns: [control_fx_N, control_fy_N, control_fz_N]
+  tcp_columns: [tcp_x_m, tcp_y_m, tcp_z_m]
+  raw_wrench_columns: [fx_N, fy_N, fz_N, tx_Nm, ty_Nm, tz_Nm]
+  time_column: time_s_ms
+  force_definition: actual_admittance_control_force_after_deadband_smoothband
+
+goal_inference:
+  architecture: simple_trajectory_goal_v1
+  module1:
+    checkpoint: null
+    freeze: true
+    history_steps: 50
+    feature_dim: 128
+    prediction_steps: null
+  trajectory:
+    num_sample_points: 10
+    position_scale: 0.8
+  goal:
+    use_unit_direction_only: true
+  scorer:
+    input_dim: 33
+    hidden_dims: [64, 32]
+  eps: 1.0e-8
+  normalization:
+    trajectory_position_scale: 0.8
+  belief:
+    update_mode: probability_ema
+    ema_alpha: 0.20
+    confidence_threshold: 0.80
+    margin_threshold: 0.25
+    stable_time: 0.30
+
+goal_inference_removed_legacy_v1:
+  disabled: true
+  note: "simple_trajectory_goal_v1 does not use force feature, TCN trajectory encoder, goal encoder, or distance geometry."
+  removed_modules:
+    - force_branch
+    - temporal_attention_pool_for_human_feature_seq
+    - predicted_trajectory_tcn
+    - trajectory_attention
+    - intent_fusion
+    - goal_encoder
+    - geometry_features
+    - distance_shortcuts
+
+goal_inference_legacy_unused:
+  geometry:
+    eps: 1.0e-8
+    motion_eps: 1.0e-5
+
+goal_definition:
+  source: raw_admittance_goal_coordinates
+  coordinate_frame: base
+  fixed_goals: null
+  goal_file: data/raw_admittance/goal_coordinates.json
+  use_goal_ids: true
+  order_is_fixed_for_v1_online: false
+
+window_sampling:
+  history_steps: 50
+  min_time_after_motion_start: 0.5
+  max_progress: 0.5
+  preferred_progress_range: [0.1, 0.3]
+  stride_steps: 10
+
+model:
+  num_sample_points: 10
+
+normalization:
+  trajectory_position_scale: 0.8
+
+goal:
+  use_unit_direction_only: true
+
+ablation:
+  simple_v1: true
+
+belief_tracker:
+  update_mode: probability_ema
+  ema_alpha: 0.20
+  confidence_threshold: 0.80
+  margin_threshold: 0.25
+  stable_steps: 3
+  stable_time: 0.30
+
+state_machine:
+  override_fresh_ms: 500
+  states:
+    - HUMAN_GUIDED
+    - HANDOVER
+    - ROBOT_LED
+    - OVERRIDE
+
+train:
+  device: cuda 
+
+goal_training:
+  lr: 0.0003
+  weight_decay: 0.0001
+  batch_size: 512
+  epochs: 100
+  save_every: 5
+  num_workers: 0
+
+eval:
+  batch_size: 128
+
+paths:
+  checkpoints: outputs/goal_checkpoints_simple_v1
+  logs: outputs/goal_logs
+  eval: outputs/goal_eval

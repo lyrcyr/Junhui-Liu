@@ -1,0 +1,19 @@
+{
+  "created_at": "2026-09-02T17:02:22",
+  "description": "Module 3 real-robot data initial TCP read from goal_inference_module2/data/raw_admittance.",
+  "source_demo": "/home/rcir/Data_Disk/ljh/Ur7e/goal_inference_module2/data/raw_admittance/target_20260828_195610/segment_017.txt",
+  "source_split": "train",
+  "source_goal_id": "target_20260828_195610",
+  "source_current_index": 695,
+  "sample_rate_hz": 100.0,
+  "tcp_xyz_m": {
+    "x": 0.2652930021286011,
+    "y": -0.14757800102233887,
+    "z": 0.5216130018234253
+  },
+  "tcp_xyz_list_m": [
+    0.2652930021286011,
+    -0.14757800102233887,
+    0.5216130018234253
+  ]
+}

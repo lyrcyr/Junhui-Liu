@@ -510,6 +510,41 @@ def parse_robot_line(line):
     )
 
 
+def format_robot_error(payload):
+    if not payload:
+        return "UNKNOWN"
+
+    summary = ",".join(payload)
+    if len(payload) < 3:
+        return summary
+
+    values = {}
+    index = 2
+    while index + 1 < len(payload):
+        values[payload[index]] = payload[index + 1]
+        index += 2
+
+    actual_speed = values.get("ACTUAL_TCP_SPEED")
+    limit = values.get("LIMIT")
+    error_speed = values.get("ERROR_SPEED")
+    if actual_speed is None and payload[0] == "TCP_SPEED_LIMIT":
+        actual_speed = payload[1]
+    if limit is None and payload[0] in ("POLICY_DELTA_SPEED_LIMIT", "TCP_SPEED_LIMIT"):
+        limit = "0.8"
+
+    details = []
+    if actual_speed is not None:
+        details.append(f"actual_speed={actual_speed} m/s")
+    if limit is not None:
+        details.append(f"limit={limit} m/s")
+    if error_speed is not None:
+        details.append(f"error_speed={error_speed} m/s")
+
+    if details:
+        return f"{summary} ({', '.join(details)})"
+    return summary
+
+
 def create_log_file(log_dir):
     log_path = log_dir / "ur7e_policy_following.txt"
     columns = [
@@ -1616,7 +1651,7 @@ def wait_for_robot_return_to_initial(conn, buffer, timeout_s=20.0):
                     if payload and payload[0] == "RETURNED_TO_INITIAL":
                         return buffer, True
                 elif message_type == "error":
-                    print(f"UR7e ERROR: {','.join(payload)}")
+                    print(f"UR7e ERROR: {format_robot_error(payload)}")
         return buffer, False
     finally:
         try:
@@ -1779,7 +1814,7 @@ def main():
 
                         message_type, payload = parse_robot_line(line)
                         if message_type == "error":
-                            print(f"UR7e ERROR: {','.join(payload)}")
+                            print(f"UR7e ERROR: {format_robot_error(payload)}")
                             buffer, returned = wait_for_robot_return_to_initial(
                                 conn,
                                 buffer,

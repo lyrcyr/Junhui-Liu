@@ -1,0 +1,271 @@
+def ur7e_goal_diffusion_infer_stream():
+  server_ip = "192.168.56.10"
+  server_port = 50004
+  socket_name = "goal_diffusion_infer_socket"
+
+  connected = False
+  while connected == False:
+    connected = socket_open(server_ip, server_port, socket_name)
+    if connected == False:
+      sleep(1.0)
+    end
+  end
+
+  socket_send_line("STATUS,CONNECTED", socket_name)
+
+  sample_frequency = 400.0
+  sample_period = 1.0 / sample_frequency
+  command_read_timeout = 0.001
+
+  initial_q = get_actual_joint_positions()
+  initial_tcp_pose = get_actual_tcp_pose()
+
+  msg = str_cat("INIT,", to_str(initial_q[0]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[1]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[2]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[3]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[4]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_q[5]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[0]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[1]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[2]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[3]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[4]))
+  msg = str_cat(msg, ",")
+  msg = str_cat(msg, to_str(initial_tcp_pose[5]))
+  msg = str_cat(msg, ",0,0,0,0,0,0,0,0,0,0,0,0")
+  socket_send_line(msg, socket_name)
+
+  zero_ftsensor()
+  sleep(0.2)
+  socket_send_line("STATUS,CALIBRATING", socket_name)
+
+  offset_fx = 0.0
+  offset_fy = 0.0
+  offset_fz = 0.0
+  offset_tx = 0.0
+  offset_ty = 0.0
+  offset_tz = 0.0
+  sample_count = 0
+  calibration_steps = floor(1.0 / sample_period)
+  while sample_count < calibration_steps:
+    raw_wrench = get_tcp_force()
+    offset_fx = offset_fx + raw_wrench[0]
+    offset_fy = offset_fy + raw_wrench[1]
+    offset_fz = offset_fz + raw_wrench[2]
+    offset_tx = offset_tx + raw_wrench[3]
+    offset_ty = offset_ty + raw_wrench[4]
+    offset_tz = offset_tz + raw_wrench[5]
+    sample_count = sample_count + 1
+    sleep(sample_period)
+  end
+
+  offset_fx = offset_fx / sample_count
+  offset_fy = offset_fy / sample_count
+  offset_fz = offset_fz / sample_count
+  offset_tx = offset_tx / sample_count
+  offset_ty = offset_ty / sample_count
+  offset_tz = offset_tz / sample_count
+  socket_send_line("STATUS,CALIBRATION_DONE", socket_name)
+
+  global target_dx = 0.0
+  global target_dy = 0.0
+  global target_dz = 0.0
+  global last_target_dx = 0.0
+  global last_target_dy = 0.0
+  global last_target_dz = 0.0
+  global safety_stop = False
+  global safety_code = 0
+  global safety_value = 0.0
+  global safety_limit = 0.0
+  global safety_actual_tcp_speed = 0.0
+  global keep_running = True
+
+  max_command_linear_speed = 0.35
+  max_command_displacement = 0.8
+  tcp_speed_limit = 0.6
+  stop_acceleration = 0.25
+  servo_lookahead_time = 0.1
+  servo_gain = 300
+
+  thread servo_motion_thread():
+    while keep_running:
+      q_servo = get_actual_joint_positions()
+      local_target_dx = target_dx
+      local_target_dy = target_dy
+      local_target_dz = target_dz
+
+      command_step_x = local_target_dx - last_target_dx
+      command_step_y = local_target_dy - last_target_dy
+      command_step_z = local_target_dz - last_target_dz
+      command_speed = sqrt(command_step_x * command_step_x + command_step_y * command_step_y + command_step_z * command_step_z) / sample_period
+      command_displacement = sqrt(local_target_dx * local_target_dx + local_target_dy * local_target_dy + local_target_dz * local_target_dz)
+
+      if command_speed > max_command_linear_speed:
+        tcp_speed = get_actual_tcp_speed()
+        tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
+        stopj(stop_acceleration)
+        global safety_stop = True
+        global safety_code = 1
+        global safety_value = command_speed
+        global safety_limit = max_command_linear_speed
+        global safety_actual_tcp_speed = tcp_linear_speed
+        global keep_running = False
+      elif command_displacement > max_command_displacement:
+        stopj(stop_acceleration)
+        global safety_stop = True
+        global safety_code = 2
+        global safety_value = command_displacement
+        global safety_limit = max_command_displacement
+        global keep_running = False
+      else:
+        tcp_speed = get_actual_tcp_speed()
+        tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
+        if tcp_linear_speed > tcp_speed_limit:
+          stopj(stop_acceleration)
+          global safety_stop = True
+          global safety_code = 3
+          global safety_value = tcp_linear_speed
+          global safety_limit = tcp_speed_limit
+          global safety_actual_tcp_speed = tcp_linear_speed
+          global keep_running = False
+        else:
+          target_tcp_pose = p[initial_tcp_pose[0] + local_target_dx, initial_tcp_pose[1] + local_target_dy, initial_tcp_pose[2] + local_target_dz, initial_tcp_pose[3], initial_tcp_pose[4], initial_tcp_pose[5]]
+          target_q = get_inverse_kin(target_tcp_pose, q_servo)
+          servoj(target_q, a = 0, v = 0, t = sample_period, lookahead_time = servo_lookahead_time, gain = servo_gain)
+          global last_target_dx = local_target_dx
+          global last_target_dy = local_target_dy
+          global last_target_dz = local_target_dz
+        end
+      end
+    end
+  end
+
+  servo_thread = run servo_motion_thread()
+  socket_send_line("STATUS,SERVO_THREAD_STARTED", socket_name)
+
+  while keep_running:
+    q = get_actual_joint_positions()
+    tcp_pose = get_actual_tcp_pose()
+    raw_wrench = get_tcp_force()
+
+    fx = raw_wrench[0] - offset_fx
+    fy = raw_wrench[1] - offset_fy
+    fz = raw_wrench[2] - offset_fz
+    tx = raw_wrench[3] - offset_tx
+    ty = raw_wrench[4] - offset_ty
+    tz = raw_wrench[5] - offset_tz
+
+    msg = str_cat("DATA,", to_str(q[0]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(q[1]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(q[2]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(q[3]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(q[4]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(q[5]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[0]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[1]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[2]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[3]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[4]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tcp_pose[5]))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(fx))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(fy))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(fz))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tx))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(ty))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(tz))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_fx))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_fy))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_fz))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_tx))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_ty))
+    msg = str_cat(msg, ",")
+    msg = str_cat(msg, to_str(offset_tz))
+    msg = str_cat(msg, ",0,0,0")
+
+    ok = socket_send_line(msg, socket_name)
+    if ok == False:
+      keep_running = False
+    else:
+      command = socket_read_ascii_float(3, socket_name, command_read_timeout)
+      if command[0] == 3:
+        if command[1] > 8000:
+          socket_send_line("STATUS,HOST_REQUESTED_STOP", socket_name)
+          keep_running = False
+        else:
+          global target_dx = command[1]
+          global target_dy = command[2]
+          global target_dz = command[3]
+        end
+      end
+    end
+
+    if keep_running:
+      sleep(sample_period)
+    end
+  end
+
+  kill servo_thread
+  stopj(0.25)
+  if safety_stop:
+    if safety_code == 1:
+      err = str_cat("ERROR,COMMAND_SPEED_LIMIT,")
+      err = str_cat(err, to_str(safety_value))
+      err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+      err = str_cat(err, to_str(safety_actual_tcp_speed))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(safety_limit))
+      socket_send_line(err, socket_name)
+    elif safety_code == 2:
+      err = str_cat("ERROR,COMMAND_DISPLACEMENT_LIMIT,")
+      err = str_cat(err, to_str(safety_value))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(safety_limit))
+      socket_send_line(err, socket_name)
+    elif safety_code == 3:
+      err = str_cat("ERROR,TCP_SPEED_LIMIT,")
+      err = str_cat(err, to_str(safety_value))
+      err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+      err = str_cat(err, to_str(safety_actual_tcp_speed))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(safety_limit))
+      socket_send_line(err, socket_name)
+    end
+  end
+  socket_send_line("STATUS,STOPPED_WITHOUT_RETURN", socket_name)
+  socket_close(socket_name)
+end
+
+ur7e_goal_diffusion_infer_stream()

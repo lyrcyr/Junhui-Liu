@@ -22,6 +22,7 @@ from scripts.eval_ddim_steps import (
     load_normalization,
 )
 from src.datasets.trajectory_dataset import (
+    MultiTrajectoryDataset,
     denormalize_action,
     denormalize_delta_force,
     denormalize_delta_delta_traj,
@@ -29,6 +30,7 @@ from src.datasets.trajectory_dataset import (
     normalize_delta_force,
     normalize_force,
     normalize_traj,
+    resolve_sample_stride,
 )
 from src.trainers.evaluation import POSITION_SCALE, POSITION_UNIT, ddim_sample
 from src.utils.seed import set_seed
@@ -121,6 +123,118 @@ def get_input_force_window(dataset, traj_id, t, hist_len):
     return hist_force.astype(np.float32)
 
 
+def parse_time_s(value):
+    if ":" not in value:
+        return float(value)
+    seconds, millis = value.split(":", 1)
+    return float(seconds) + float(millis) / 1000.0
+
+
+def unique_monotonic(time_s, *arrays):
+    order = np.argsort(time_s, kind="stable")
+    sorted_time = time_s[order]
+    keep_sorted = np.concatenate(([True], np.diff(sorted_time) > 0.0))
+    keep_order = order[keep_sorted]
+    return (time_s[keep_order],) + tuple(array[keep_order] for array in arrays)
+
+
+def resample_array(time_s, array, target_time):
+    columns = [
+        np.interp(target_time, time_s, array[:, axis])
+        for axis in range(array.shape[1])
+    ]
+    return np.stack(columns, axis=1)
+
+
+def make_target_time(time_s, sample_rate_hz):
+    dt = 1.0 / float(sample_rate_hz)
+    return np.arange(time_s[0], time_s[-1] + dt * 0.5, dt, dtype=np.float64)
+
+
+def load_admittance_segment(path):
+    with open(path, "r", newline="", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    if not rows:
+        raise ValueError(f"{path} is empty")
+
+    required = [
+        "time_s_ms",
+        "tcp_x_m",
+        "tcp_y_m",
+        "tcp_z_m",
+        "control_fx_N",
+        "control_fy_N",
+        "control_fz_N",
+    ]
+    missing = [name for name in required if name not in rows[0]]
+    if missing:
+        raise KeyError(f"{path} missing required columns: {missing}")
+
+    time_s = np.asarray([parse_time_s(row["time_s_ms"]) for row in rows], dtype=np.float64)
+    force = np.asarray(
+        [
+            [row["control_fx_N"], row["control_fy_N"], row["control_fz_N"]]
+            for row in rows
+        ],
+        dtype=np.float64,
+    )
+    traj = np.asarray(
+        [
+            [row["tcp_x_m"], row["tcp_y_m"], row["tcp_z_m"]]
+            for row in rows
+        ],
+        dtype=np.float64,
+    )
+    return unique_monotonic(time_s, force, traj)
+
+
+def build_admittance_dataset(cfg, normalization, raw_root, pattern, sample_rate_hz):
+    search_pattern = os.path.join(raw_root, "**", pattern)
+    paths = sorted(glob.glob(search_pattern, recursive=True))
+    if not paths:
+        raise FileNotFoundError(f"No admittance segment files matched: {search_pattern}")
+
+    min_length = int(cfg["data"]["hist_len"]) + int(cfg["data"]["pred_len"])
+    trajectories = []
+    skipped = 0
+    for path in paths:
+        time_s, force, traj = load_admittance_segment(path)
+        target_time = make_target_time(time_s, sample_rate_hz)
+        if len(target_time) < min_length:
+            skipped += 1
+            continue
+        trajectories.append(
+            {
+                "path": path,
+                "force": resample_array(time_s, force, target_time).astype(np.float32),
+                "traj": resample_array(time_s, traj, target_time).astype(np.float32),
+            }
+        )
+
+    if not trajectories:
+        raise RuntimeError(
+            f"No admittance trajectories long enough for hist_len+pred_len={min_length}."
+        )
+
+    dataset = MultiTrajectoryDataset(
+        trajectories=trajectories,
+        hist_len=cfg["data"]["hist_len"],
+        pred_len=cfg["data"]["pred_len"],
+        normalization=normalization,
+        axis_mode=cfg["data"].get("axis_mode", "joint_xyz"),
+        axis_dim=cfg["data"].get("raw_traj_dim", cfg["data"]["traj_dim"]),
+        sample_stride=resolve_sample_stride(
+            cfg["data"].get("sample_interval_ms", 10),
+            int(round(1000.0 / float(sample_rate_hz))),
+        ),
+    )
+    dataset.source_description = (
+        f"admittance:{raw_root} ({len(trajectories)} segments, "
+        f"{sample_rate_hz:g} Hz, skipped {skipped})"
+    )
+    return dataset
+
+
 def predict_window_axes(
     cfg,
     dataset,
@@ -205,9 +319,17 @@ def plot_components(ax, data, label_prefix, linestyle="-", linewidth=1.3, alpha=
 
 
 def plot_single_rollout(ax, item):
-    pred = item["pred"] * POSITION_SCALE
+    metric_horizon_steps = item.get("metric_horizon_steps")
+    pred = item["pred"]
     initial = item.get("initial", item.get("target"))
     optimized = item.get("optimized", item.get("target"))
+    if metric_horizon_steps is not None:
+        pred = pred[:metric_horizon_steps]
+        if initial is not None:
+            initial = initial[:metric_horizon_steps]
+        if optimized is not None:
+            optimized = optimized[:metric_horizon_steps]
+    pred = pred * POSITION_SCALE
     if initial is not None:
         initial = initial * POSITION_SCALE
     if optimized is not None:
@@ -402,6 +524,7 @@ def save_visual_rollouts(
     small_force,
     plot_seed,
     ddim_steps,
+    metric_horizon_steps=None,
     output_dir="outputs/figures",
 ):
     import matplotlib
@@ -505,6 +628,7 @@ def save_visual_rollouts(
                 "initial_delta_delta_x": initial_delta_delta_x,
                 "actual_delta_delta_x": actual_delta_delta_x,
                 "future_force": future_force,
+                "metric_horizon_steps": metric_horizon_steps,
             }
         )
 
@@ -566,6 +690,7 @@ def save_visual_rollouts(
                 (pred_len, raw_traj_dim), dtype=np.float32
             ),
             "future_force": np.zeros((pred_len, raw_traj_dim), dtype=np.float32),
+            "metric_horizon_steps": metric_horizon_steps,
         }
     )
 
@@ -640,7 +765,11 @@ def empty_accumulator():
     }
 
 
-def accumulate(acc, pred_real, target_real):
+def accumulate(acc, pred_real, target_real, metric_horizon_steps=None):
+    if metric_horizon_steps is not None:
+        horizon = int(metric_horizon_steps)
+        pred_real = pred_real[:, :horizon]
+        target_real = target_real[:, :horizon]
     diff = (pred_real - target_real) * POSITION_SCALE
     distances = np.linalg.norm(diff, axis=-1)
     acc["se"] += float(np.sum(diff ** 2))
@@ -675,10 +804,17 @@ def print_header(header):
     print(f"  force_input_mode: {header['force_input_mode']}")
     print(f"  trajectory_input_mode: {header['trajectory_input_mode']}")
     print(f"  normalization_mode: {header['normalization_mode']}")
+    print(f"  normalization_source: {header['normalization_source']}")
     print(f"  condition_encoder_mode: {header['condition_encoder_mode']}")
+    print(f"  eval_data_source: {header['eval_data_source']}")
     print(f"  processed_data: {header['processed_data']}")
     print(f"  device: {header['device']}")
     print(f"  num_windows: {header['num_windows']}")
+    print(
+        "  metric_horizon: "
+        f"{header['metric_horizon_ms']:.0f} ms "
+        f"({header['metric_horizon_steps']} steps)"
+    )
 
 
 def print_table(title, rows, per_sample):
@@ -745,6 +881,7 @@ def evaluate_loader(
     device,
     force_override,
     small_force,
+    metric_horizon_steps=None,
 ):
     num_workers = int(cfg["data"]["num_workers"])
     loader_kwargs = {
@@ -853,7 +990,7 @@ def evaluate_loader(
                 dataset=dataset,
                 normalization=normalization,
             )
-            accumulate(acc, pred_real, target_real)
+            accumulate(acc, pred_real, target_real, metric_horizon_steps)
             batch_count += 1
 
         synchronize(device)
@@ -869,6 +1006,7 @@ def evaluate_loader(
             "force_override": force_override,
             "small_force": small_force if force_override == "small" else "",
             "ddim_steps": ddim_steps,
+            "metric_horizon_steps": metric_horizon_steps or cfg["data"]["pred_len"],
             "num_batches": batch_count,
             "num_samples": acc["samples"],
             "position_unit": POSITION_UNIT,
@@ -915,6 +1053,37 @@ def main():
         default="dataset",
         help="Replace force-delta input with dataset force delta, zero delta, or a small delta.",
     )
+    parser.add_argument(
+        "--eval-data-source",
+        choices=["training", "admittance"],
+        default="training",
+        help="Evaluate on the checkpoint training npz data or newly collected admittance txt segments.",
+    )
+    parser.add_argument(
+        "--admittance-root",
+        default="../goal_inference_module2/data/raw_admittance",
+        help="Root containing target_*/segment_*.txt files for --eval-data-source admittance.",
+    )
+    parser.add_argument(
+        "--admittance-pattern",
+        default="segment_*.txt",
+        help="Segment file name pattern under --admittance-root.",
+    )
+    parser.add_argument(
+        "--admittance-sample-rate-hz",
+        type=float,
+        default=100.0,
+        help="Resample newly collected admittance logs to this rate before evaluation.",
+    )
+    parser.add_argument(
+        "--metric-horizon-ms",
+        type=float,
+        default=None,
+        help=(
+            "Only compute rollout metrics over the first N milliseconds. "
+            "For example, 500 evaluates the first 500 ms while the model still predicts its full horizon."
+        ),
+    )
     parser.add_argument("--small-force", type=float, default=1e-6)
     parser.add_argument("--output", default=None)
     args = parser.parse_args()
@@ -930,7 +1099,19 @@ def main():
     checkpoint = load_checkpoint(args.checkpoint, device)
     cfg = checkpoint["config"]
     normalization = load_normalization(checkpoint)
-    dataset = build_dataset(cfg, normalization)
+    if args.eval_data_source == "admittance":
+        dataset = build_admittance_dataset(
+            cfg=cfg,
+            normalization=normalization,
+            raw_root=args.admittance_root,
+            pattern=args.admittance_pattern,
+            sample_rate_hz=args.admittance_sample_rate_hz,
+        )
+    else:
+        dataset = build_dataset(cfg, normalization)
+        dataset.source_description = cfg["paths"].get(
+            "optimized_action_data", "data/processed_split_optimized_actions"
+        )
     condition_encoder, diffusion = build_models(cfg, checkpoint, device)
 
     batch_size = args.batch_size or int(cfg["eval"]["batch_size"])
@@ -939,6 +1120,11 @@ def main():
         if args.max_batches is not None
         else int(cfg.get("eval", {}).get("max_batches", 20))
     )
+    source_interval_ms = float(cfg["data"].get("sample_interval_ms", 10))
+    metric_horizon_steps = None
+    if args.metric_horizon_ms is not None:
+        metric_horizon_steps = int(round(float(args.metric_horizon_ms) / source_interval_ms))
+        metric_horizon_steps = max(1, min(metric_horizon_steps, int(cfg["data"]["pred_len"])))
 
     header = {
         "checkpoint": args.checkpoint,
@@ -946,14 +1132,16 @@ def main():
         "global_cond_dim": checkpoint.get("global_cond_dim"),
         "target_mode": checkpoint.get("target_mode"),
         "normalization_mode": checkpoint.get("normalization_mode"),
+        "normalization_source": "checkpoint",
         "force_input_mode": checkpoint.get("force_input_mode"),
         "trajectory_input_mode": checkpoint.get("trajectory_input_mode"),
         "condition_encoder_mode": checkpoint.get("condition_encoder_mode"),
-        "processed_data": cfg["paths"].get(
-            "optimized_action_data", "data/processed_split_optimized_actions"
-        ),
+        "processed_data": dataset.source_description,
         "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "num_windows": len(dataset),
+        "eval_data_source": args.eval_data_source,
+        "metric_horizon_ms": args.metric_horizon_ms or source_interval_ms * int(cfg["data"]["pred_len"]),
+        "metric_horizon_steps": metric_horizon_steps or int(cfg["data"]["pred_len"]),
         "force_override": args.force_override,
         "small_force": args.small_force if args.force_override == "small" else "",
     }
@@ -975,6 +1163,7 @@ def main():
         device=device,
         force_override=args.force_override,
         small_force=args.small_force,
+        metric_horizon_steps=metric_horizon_steps,
     )
     print_table("Batch throughput, per-sample amortized time", throughput_rows, per_sample=False)
 
@@ -996,6 +1185,7 @@ def main():
             device=device,
             force_override=args.force_override,
             small_force=args.small_force,
+            metric_horizon_steps=metric_horizon_steps,
         )
         print_table("Single-sample latency", latency_rows, per_sample=True)
         print_latency_summary(latency_rows)
@@ -1007,7 +1197,9 @@ def main():
     if args.output is None:
         epoch = checkpoint.get("epoch", "unknown")
         suffix = "" if args.force_override == "dataset" else f"_{args.force_override}_force"
-        args.output = f"outputs/eval/current_strategy_epoch_{epoch}{suffix}_cuda.csv"
+        data_suffix = "" if args.eval_data_source == "training" else "_admittance"
+        horizon_suffix = "" if args.metric_horizon_ms is None else f"_{int(args.metric_horizon_ms)}ms"
+        args.output = f"outputs/eval/current_strategy_epoch_{epoch}{data_suffix}{suffix}{horizon_suffix}_cuda.csv"
 
     os.makedirs(os.path.dirname(args.output), exist_ok=True)
     with open(args.output, "w", newline="", encoding="utf-8") as f:
@@ -1028,6 +1220,7 @@ def main():
         small_force=args.small_force,
         plot_seed=args.plot_seed,
         ddim_steps=args.steps[0],
+        metric_horizon_steps=metric_horizon_steps,
     )
     print(f"saved {grid_path}", flush=True)
     print(f"saved {delta_path}", flush=True)

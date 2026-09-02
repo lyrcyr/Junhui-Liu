@@ -24,6 +24,12 @@ outputs/
 runs/
 wandb/
 
+# Generated datasets and robot capture batches
+goal_inference_module2/data/raw_admittance/target_*/
+robot_goal_diffusion_module3/data/cache/
+robot_goal_diffusion_module3/data/cache_smoke/
+robot_goal_diffusion_module3/data/processed/
+
 # Model weights
 *.pth
 *.pt

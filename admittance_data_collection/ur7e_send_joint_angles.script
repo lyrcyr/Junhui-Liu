@@ -15,7 +15,7 @@ def ur7e_admittance_control():
 
   sample_frequency = 400.0
   sample_period = 1.0 / sample_frequency
-  calibration_duration = 5.0
+  calibration_duration = 3.0
 
   force_deadband = 3
   force_smoothband = 1.0
@@ -30,14 +30,15 @@ def ur7e_admittance_control():
   admittance_damping_y = 140.0 / scale_damping
   admittance_damping_z = 140.0 / scale_damping
 
-  max_command_linear_speed = 0.8
+  max_command_linear_speed = 1.0
   max_admittance_displacement = 0.8
-  tcp_speed_limit = 0.85
+  tcp_speed_limit = 1.0
   stop_acceleration = 0.25
   servo_lookahead_time = 0.1
   servo_gain = 300
   return_acceleration = 0.5
   return_velocity = 0.25
+  command_read_timeout = 0.1
 
   initial_q = get_actual_joint_positions()
   initial_tcp_pose = get_actual_tcp_pose()
@@ -117,7 +118,29 @@ def ur7e_admittance_control():
   next_xe_z = 0.0
 
   keep_running = True
-  while keep_running:
+  return_to_initial = True
+  stop_requested_by_host = False
+
+  thread command_listener():
+    while keep_running and stop_requested_by_host == False:
+      command = socket_read_ascii_float(3, socket_name, command_read_timeout)
+      if command[0] == 3:
+        if command[1] > 9000:
+          global stop_requested_by_host = True
+          global return_to_initial = True
+        else:
+          if command[1] > 8000:
+            global stop_requested_by_host = True
+            global return_to_initial = False
+          end
+        end
+      end
+    end
+  end
+
+  command_thread = run command_listener()
+
+  while keep_running and stop_requested_by_host == False:
     q = get_actual_joint_positions()
     tcp_pose = get_actual_tcp_pose()
     raw_wrench = get_tcp_force()
@@ -178,10 +201,15 @@ def ur7e_admittance_control():
     if command_speed > max_command_linear_speed:
       tcp_speed = get_actual_tcp_speed()
       tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
+      error_speed = command_speed - max_command_linear_speed
       stopj(stop_acceleration)
       err = str_cat("ERROR,ADMITTANCE_SPEED_LIMIT,", to_str(command_speed))
       err = str_cat(err, ",ACTUAL_TCP_SPEED,")
       err = str_cat(err, to_str(tcp_linear_speed))
+      err = str_cat(err, ",LIMIT,")
+      err = str_cat(err, to_str(max_command_linear_speed))
+      err = str_cat(err, ",ERROR_SPEED,")
+      err = str_cat(err, to_str(error_speed))
       socket_send_line(err, socket_name)
       keep_running = False
     else:
@@ -209,8 +237,15 @@ def ur7e_admittance_control():
         tcp_speed = get_actual_tcp_speed()
         tcp_linear_speed = sqrt(tcp_speed[0] * tcp_speed[0] + tcp_speed[1] * tcp_speed[1] + tcp_speed[2] * tcp_speed[2])
         if tcp_linear_speed > tcp_speed_limit:
+          error_speed = tcp_linear_speed - tcp_speed_limit
           stopj(stop_acceleration)
           err = str_cat("ERROR,TCP_SPEED_LIMIT,", to_str(tcp_linear_speed))
+          err = str_cat(err, ",ACTUAL_TCP_SPEED,")
+          err = str_cat(err, to_str(tcp_linear_speed))
+          err = str_cat(err, ",LIMIT,")
+          err = str_cat(err, to_str(tcp_speed_limit))
+          err = str_cat(err, ",ERROR_SPEED,")
+          err = str_cat(err, to_str(error_speed))
           socket_send_line(err, socket_name)
           keep_running = False
         else:
@@ -280,8 +315,24 @@ def ur7e_admittance_control():
     end
   end
 
-  sleep(2.0)
-  movej(initial_q, a = return_acceleration, v = return_velocity)
+  kill command_thread
+
+  if stop_requested_by_host:
+    if return_to_initial:
+      socket_send_line("STATUS,HOST_REQUESTED_RETURN", socket_name)
+    else:
+      socket_send_line("STATUS,HOST_REQUESTED_STOP_WITHOUT_RETURN", socket_name)
+    end
+    stopj(stop_acceleration)
+  end
+
+  if return_to_initial:
+    socket_send_line("STATUS,RETURNING_TO_INITIAL", socket_name)
+    movej(initial_q, a = return_acceleration, v = return_velocity)
+    socket_send_line("STATUS,RETURNED_TO_INITIAL", socket_name)
+  else:
+    socket_send_line("STATUS,STOPPED_WITHOUT_RETURN", socket_name)
+  end
   socket_close(socket_name)
 end
 

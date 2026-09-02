@@ -1,162 +1,382 @@
-# UR7e 数据采集与策略跟随
+# UR7e Shared Autonomy Project
 
-本目录现在分为两条链路：
+本项目围绕 UR7e 机械臂的人机共享控制实验，包含数据采集、人的意图轨迹扩散预测、目标推断、目标条件机器人轨迹扩散策略，以及在线运行框架。
 
-1. `admittance_data_collection/`：原有导纳控制采数据链路。
-2. `policy_following_scripts/`：后续策略输出后，机械臂按模型预测轨迹跟随移动的链路。
+当前仓库已经从早期的“导纳采集 + 策略跟随”脚本，扩展为三类模型模块和一个系统级 runtime。根目录 README 只做总览和入口导航；每个模块的训练细节以模块内 README 和配置文件为准。
 
-## 当前脚本归档结论
+## 项目结构
 
-根目录下原来的脚本已经归档到 `admittance_data_collection/`。这些文件确实主要用于导纳采数据：
+```text
+Ur7e/
+├── admittance_data_collection/       # UR7e 导纳控制采集链路
+├── policy_following_scripts/         # 旧版 Module 1 策略跟随实验链路
+├── intent_diffusion_xPrediction/     # Module 1: 力历史 -> 人未来位移扩散预测
+├── goal_inference_module2/           # Module 2: Module 1 预测轨迹 + 候选目标方向 -> 目标概率
+├── robot_goal_diffusion_module3/     # Module 3: 历史机器人位移 + 目标相对位置 -> 机器人未来位移
+├── intent_shared/                    # 跨模块复用代码，主要是 Module 1 加载和 DDIM 推理桥接
+├── shared_autonomy_runtime/          # 在线系统入口，当前机器人控制仍为纯导纳，Module 1/2 旁路观测
+├── ros_remote_moveit/                # ROS2 / MoveIt 远程控制记录
+├── third_party/URScript_Examples/    # Universal Robots 官方 URScript 示例子模块
+├── logs/                             # 早期采集和策略跟随日志
+├── DIFFUSION_NETWORK_STRUCTURE.md    # Module 1 网络结构检查记录
+└── PROJECT_MEMORY.md                 # 项目过程记录
+```
 
-- `ur7e_send_joint_angles.script`：机器人端运行三轴平移导纳控制，读取力传感器、TCP 位姿和关节角，并把数据回传到工作站。
-- `run_ur7e_joint_angle_stream.py`：工作站端发送 URScript，监听机器人连接，保存 `logs/admittance_collection/ur7e_session_*/ur7e_joint_force.txt`，并生成力和轨迹图。
-- `plot_random_trajectory_windows.py`：从采集日志中抽取 TCP 轨迹窗口并画图，用于后续数据分析。
-- `ur7e_socket_probe.script`：机器人到工作站 socket 连通性探测。
+## 总体数据流
 
-归档后的采集脚本仍可运行：
+```text
+UR7e 导纳控制采集
+  -> goal_inference_module2/data/raw_admittance/target_*/segment_*.txt
+  -> Module 1 训练: force/control force history -> future human delta x
+  -> Module 2 训练: Module 1 predicted trajectory + candidate goal direction -> goal probability
+  -> Module 3 训练: robot delta x history + goal-relative condition -> future robot delta x
+  -> shared_autonomy_runtime 在线运行
+```
+
+当前 `shared_autonomy_runtime` 的 Stage 1 策略是：
+
+```text
+robot_command = admittance_command
+```
+
+也就是说，真实机器人仍由导纳控制直接驱动；Module 1、Module 2 和 `GoalBeliefTracker` 只做在线观测与日志记录，尚未接管机器人控制。Module 3 接入和权限仲裁接口已经预留，但不是当前默认闭环控制路径。
+
+## 模块说明
+
+### 1. 导纳数据采集
+
+目录：`admittance_data_collection/`
+
+主要入口：
 
 ```bash
 python admittance_data_collection/run_ur7e_joint_angle_stream.py
 ```
 
-新日志按用途分类保存：
+默认参数：
 
 ```text
-logs/admittance_collection/  导纳采集数据
-logs/policy_following/       策略跟随数据、推理轨迹和对比图
+UR7e IP:        192.168.56.101
+URScript port:  30002
+listen port:    50002
+URScript:       admittance_data_collection/ur7e_send_joint_angles.script
+log dir:        goal_inference_module2/data/raw_admittance
 ```
 
-历史遗留的 `logs/ur7e_session_*` 和 `logs/ur7e_policy_session_*` 不会自动移动。
-
-## 导纳采集链路
-
-原导纳采集链路只控制 TCP 平移方向 `x/y/z`，姿态保持初始姿态。
-
-导纳形式：
+一次运行会创建一个 `target_YYYYMMDD_HHMMSS/` 目录，每段 force-active 示教保存为一个 `segment_*.txt`。默认记录并使用经过死区和平滑区处理后的导纳控制力：
 
 ```text
-M * Xdd + C * Xd = Fh
+control_fx_N, control_fy_N, control_fz_N
 ```
 
-离散实现：
+原始标定后的 `fx_N/fy_N/fz_N/tx_Nm/ty_Nm/tz_Nm` 保留为诊断量。
 
-```text
-Xdd = (Fh - C * Xd) / M
-Xd  = Xd + Xdd * dt
-X   = X + Xd * dt
-```
-
-然后生成目标 TCP 位姿：
-
-```text
-target_pose = initial_tcp_pose + X
-target_q = get_inverse_kin(target_pose)
-servoj(target_q)
-```
-
-这条链路保留原有力死区和平滑区机制，日志中同时保存原始标定后的力和经过死区平滑后的 `control_fx/control_fy/control_fz`。
-
-## 策略跟随链路
-
-新增目录：
-
-```text
-policy_following_scripts/
-  run_ur7e_policy_following.py
-  ur7e_policy_following.script
-```
-
-运行入口：
+常用参数：
 
 ```bash
-/home/rcir/miniconda3/envs/initentDiffusion/bin/python policy_following_scripts/run_ur7e_policy_following.py
+python admittance_data_collection/run_ur7e_joint_angle_stream.py \
+    --target-id target_test \
+    --log-dir goal_inference_module2/data/raw_admittance
 ```
 
-系统默认 `python` 环境可能没有 `torch`，策略跟随链路建议使用上面的 `initentDiffusion` 环境运行。
+随机窗口可视化：
 
-每次运行会保存到：
+```bash
+python admittance_data_collection/plot_random_trajectory_windows.py \
+    --log path/to/ur7e_joint_force.txt
+```
+
+### 2. Module 1: 人意图轨迹扩散预测
+
+目录：`intent_diffusion_xPrediction/`
+
+功能：
+
+```text
+force history + force delta history -> future Cartesian delta trajectory
+```
+
+当前默认配置在 `intent_diffusion_xPrediction/configs/default.yaml`：
+
+```text
+sample rate:      100 Hz
+history steps:    50
+prediction steps: 60
+force dim:        3
+trajectory dim:   3
+condition encoder: SimpleTCN, 128 channels
+condition dim:    6400
+diffusion target: x0
+DDIM steps:       1
+```
+
+常用命令：
+
+```bash
+cd intent_diffusion_xPrediction
+python scripts/preprocess_logs_100hz.py
+python scripts/train.py
+python scripts/train.py --resume-latest --additional-epochs 20
+python scripts/infer_ddim.py --checkpoint outputs/checkpoints/epoch_100.pt
+python scripts/visualize.py
+```
+
+如果需要以优化后的 action 作为训练目标：
+
+```bash
+python scripts/optimize_all_action_trajectories.py
+python scripts/train.py --use-optimized-actions
+```
+
+更细的网络结构和张量接口见 `DIFFUSION_NETWORK_STRUCTURE.md`。注意该文档是一次检查记录；默认运行参数请优先看当前 `configs/default.yaml`。
+
+### 3. Module 2: 目标推断
+
+目录：`goal_inference_module2/`
+
+功能：
+
+```text
+Module 1 predicted trajectory + candidate goal unit direction -> instant goal probability
+```
+
+Module 2 通过 `intent_shared/module1_bridge.py` 加载冻结的 Module 1，生成未来轨迹，再对每个候选目标方向打分。`GoalBeliefTracker` 不参与训练，只在线做概率 EMA：
+
+```text
+b_t = (1 - alpha) b_{t-1} + alpha p_t
+```
+
+默认配置：`goal_inference_module2/configs/goal_inference.yaml`
+
+数据默认位置：
+
+```text
+goal_inference_module2/data/raw_admittance/
+├── goal_coordinates.json
+└── target_*/segment_*.txt
+```
+
+常用命令：
+
+```bash
+cd goal_inference_module2
+python scripts/build_goal_dataset.py --config configs/goal_inference.yaml
+python scripts/train_goal_inference.py --config configs/goal_inference.yaml
+python scripts/train_goal_inference.py --config configs/goal_inference.yaml --rebuild-cache
+python scripts/eval_goal_inference.py --config configs/goal_inference.yaml --checkpoint outputs/goal_checkpoints_simple_v1/goal_epoch_95.pt --split test
+python scripts/calibrate_goal_inference.py --config configs/goal_inference.yaml --checkpoint outputs/goal_checkpoints_simple_v1/goal_epoch_95.pt
+```
+
+快速小缓存训练：
+
+```bash
+python scripts/train_goal_inference.py \
+    --config configs/goal_inference_smoke.yaml \
+    --rebuild-cache \
+    --max-cache-samples-per-split 128
+```
+
+### 4. Module 3: 目标条件机器人轨迹扩散
+
+目录：`robot_goal_diffusion_module3/`
+
+功能：
+
+```text
+[Delta X_history, G - X_history] -> SimpleTCN -> Conditional 1D U-Net -> Delta X_future
+```
+
+Module 3 训练时不调用 Module 1 或 Module 2。它直接读取 Module 2 的完整 raw admittance demonstrations，并使用 `goal_coordinates.json` 中的真实目标位置。
+
+默认配置：`robot_goal_diffusion_module3/configs/default.yaml`
+
+关键默认值：
+
+```text
+history steps:    50
+prediction steps: 60
+sample rate:      100 Hz
+input dim:        6
+condition dim:    6400
+normalization:    std_only
+diffusion target: x0
+DDIM steps:       1
+```
+
+常用命令：
+
+```bash
+cd robot_goal_diffusion_module3
+python scripts/build_dataset.py --config configs/default.yaml
+python scripts/train.py --config configs/default.yaml
+python scripts/eval.py --config configs/default.yaml --checkpoint outputs/checkpoints/best.pt --split test
+```
+
+快速 smoke run：
+
+```bash
+cd robot_goal_diffusion_module3
+python scripts/train.py --config configs/smoke.yaml --build-cache
+python scripts/eval.py --config configs/smoke.yaml --checkpoint outputs/checkpoints_smoke/best.pt --split test
+```
+
+### 5. 在线共享自主 runtime
+
+目录：`shared_autonomy_runtime/`
+
+统一入口：
+
+```bash
+python shared_autonomy_runtime/scripts/run_online_system.py \
+    --config shared_autonomy_runtime/configs/online_eval.yaml
+```
+
+dry run：
+
+```bash
+python shared_autonomy_runtime/scripts/run_online_system.py \
+    --config shared_autonomy_runtime/configs/online_eval.yaml \
+    --dry-run
+```
+
+绘制已有 session：
+
+```bash
+python shared_autonomy_runtime/scripts/plot_online_session.py \
+    --session shared_autonomy_runtime/outputs/session_YYYYMMDD_HHMMSS
+```
+
+当前在线数据流：
+
+```text
+UR7e/admittance controller
+  -> RealtimeBuffer
+  -> Module 1
+  -> Module 2
+  -> GoalBeliefTracker
+  -> online belief logs
+```
+
+运行前需要检查 `shared_autonomy_runtime/configs/online_eval.yaml`：
+
+```yaml
+candidate_goals:
+  goals:
+    - id: target_...
+      position: [x, y, z]
+
+module2:
+  checkpoint: path/to/goal_epoch_x.pt
+```
+
+如果候选目标坐标为 `null`，真实机器人模式会拒绝启动。
+
+### 6. 旧版策略跟随链路
+
+目录：`policy_following_scripts/`
+
+这是 Module 1 输出轨迹直接驱动 UR7e 跟随的实验链路，独立于当前 `shared_autonomy_runtime`。
+
+推荐使用包含 `torch` 的环境运行：
+
+```bash
+/home/rcir/miniconda3/envs/initentDiffusion/bin/python \
+    policy_following_scripts/run_ur7e_policy_following.py
+```
+
+默认日志：
 
 ```text
 logs/policy_following/ur7e_policy_session_YYYYMMDD_HHMMSS/
 ```
 
-包含：
+保留的关键保护包括 TCP 速度上限、策略命令速度上限、策略位移幅值上限和 host command timeout。该链路会把模型输出作为机器人目标发送，运行风险高于当前 Stage 1 runtime。
 
-```text
-ur7e_policy_following.txt          每个 2 ms 控制点的实际 TCP、交互力、死区后力、实际发送的跟踪目标
-ur7e_policy_predictions.txt        每次 DDIM 推理输出的完整 20 点未来轨迹
-rejected_policy_predictions.txt    策略速度/位移等安全检查触发时被拦下的完整 200 ms 策略轨迹
-ur7e_policy_initial_state.txt      初始关节角和 TCP 位姿
-inference_200ms_tracking_comparison.png  随机 6 次推理切换后的 200 ms 实际轨迹、发送目标和策略目标对比图
-policy_switch_target_jumps.txt      每次切换推理时策略目标相对上一发送目标的突变量
-interaction_trajectory.png         全程 3D 轨迹和 XY 投影、TCP 位移和 200 ms 推理轨迹叠加、死区后交互力曲线
-force_active_1s_delta_x_windows.png  力非零后随机 6 条 1s 窗口：相邻两帧 delta x、相对窗口起点 delta x、实际/预测 3D 轨迹和 XY 投影、对应死区后交互力、总力 F
+## 环境依赖
+
+建议 Python 3.10+，并使用已有的 conda 环境：
+
+```bash
+/home/rcir/miniconda3/envs/initentDiffusion/bin/python
 ```
 
-所有包含 3D TCP 轨迹的图都会同时绘制 XY 平面投影。所有策略跟随图都会标出策略切换时刻：时间曲线使用竖向虚线，3D/XY 轨迹使用橙色或红色散点。
+Module 1 依赖：
 
-默认配置：
-
-```text
-UR7e IP:        192.168.56.101
-URScript 端口: 30002
-工作站监听端口: 50003
-URScript 文件: policy_following_scripts/ur7e_policy_following.script
-模型配置:       intent_diffusion_xPrediction/configs/default.yaml
-checkpoint:     intent_diffusion_xPrediction/outputs/checkpoints 下修改时间最新的 epoch_*.pt，当前检测到 epoch_60.pt
-控制周期:       2 ms，500 Hz
-策略采样周期:   10 ms，每 5 个控制点取 1 个策略输入点
-策略块长度:     200 ms，20 个策略点
-重叠拼接:       50 ms，5 个策略点
-推理发起间隔:   150 ms，约 6.67 Hz
-servoj 参数:    lookahead_time = 0.03, gain = 1200
-历史输入:       10 个策略点，100 ms
-模型输出:       20 个策略点，200 ms
-DDIM steps:     读取配置，当前为 1
+```bash
+pip install -r intent_diffusion_xPrediction/requirements.txt
 ```
 
-### 信息传递框架
+Module 3 依赖：
 
-机器人端仍通过 socket 连接工作站端：
+```bash
+pip install -r robot_goal_diffusion_module3/requirements.txt
+```
 
-1. 工作站发送 URScript 到机器人。
-2. URScript 启动后连接回工作站。
-3. URScript 每 2 ms 发送一次 `DATA`，包含关节角、TCP 位姿、标定后的六维力/力矩、力偏置、经过死区平滑后的三轴控制力。
-4. 工作站端每 5 个控制点取 1 个策略点，缓存最近 10 个策略点，把最近 100 ms 的三轴控制力和实际 TCP 位置送入模型。
-5. 策略层每 150 ms 发起下一次推理，模型仍输出 200 ms 未来轨迹；新旧策略块在 50 ms 重叠区域内线性混合拼接，轨迹缓存与插值器把 10 ms 策略目标线性拆成 5 个 2 ms 路点。
-6. 上位机在每条机器人 `DATA` 到来后立即回发当前 2 ms 插值路点；策略推理只更新轨迹缓存，不直接决定单次机器人关节伺服目标。
-7. URScript 通信主循环只更新最新目标位移，机器人端独立运动线程持续构造目标 TCP 位姿，通过 `get_inverse_kin` 转成关节角，并用 `servoj` 做 500 Hz 高频跟踪，姿态保持初始姿态。
+Module 2 和 runtime 复用 Module 1/3 的常见依赖，主要包括 `numpy`、`torch`、`pyyaml`、`matplotlib`、`pandas`、`scipy`、`tqdm`、`scikit-learn`。
 
-URScript 的 socket 读取不再使用无限阻塞的 `timeout=0`：当前为 1 ms 短超时。偶发未读到新路点时运动线程沿用上一目标继续 `servoj` 跟踪，连续约 50 ms 未收到上位机路点会触发 `HOST_COMMAND_TIMEOUT` 停机。
+如果首次克隆仓库，需要初始化 URScript 示例子模块：
 
-主动在 Python 端中断程序、Python 端触发安全停机、或 URScript 端触发安全错误时，工作站都会等待 URScript 停止跟踪线程、等待 2 s、`movej` 回到初始关节位置，并收到 `RETURNED_TO_INITIAL` 状态后再关闭连接。
+```bash
+git submodule update --init --recursive
+```
 
-传给策略的力是经过死区平滑后的 `control_fx/control_fy/control_fz`，不是未经死区处理的标定力。
+## 测试
 
-### 推理与滚动跟踪时序
+当前包含 Module 2 和 Module 3 的单元测试：
 
-当前实现按以下规则调度：
+```bash
+pytest goal_inference_module2/tests
+pytest robot_goal_diffusion_module3/tests
+```
 
-- 人的控制力为 0 时，不经过网络模型，机器人保持当前实际 TCP 位置。
-- 力在死区内时，`control_fx/control_fy/control_fz` 全为 0，不启动策略推理；工作站回发当前实际 TCP 相对初始 TCP 的位移作为保持目标，因此不会因为全零输入下的模型非零输出而移动。
-- 控制力连续非零满 100 ms 后，读取最近 100 ms 的力和实际 TCP 位置信息，启动一次 DDIM 推理。
-- 推理在常驻后台线程执行，启动时会先 warmup，避免每轮新建线程造成 CUDA 冷启动延迟；不阻塞 2 ms 控制循环和机器人端安全检测。
-- 在线推理使用 `torch.inference_mode()` 和固定输入 buffer 复用，减少每次推理的 Python/PyTorch 分配开销；如需尝试 PyTorch 编译优化，可运行时增加 `--compile-model`。
-- 模型输出未来 20 个点，即 200 ms 的位置序列。
-- 每轮策略块包含 20 个 10 ms 点，即 200 ms 轨迹；默认 `--overlap-ms 50`，所以当前块执行到第 15 个策略点后就用最新的 100 ms 历史启动下一次推理。
-- 新推理结果接入后，前 5 个 10 ms 点作为重叠拼接区域：旧策略剩余目标和新策略目标按线性权重混合，减少切换处速度突变。
-- 新推理结果到达时，根据推理实际占用的 10 ms tick 数跳过已经过期的未来点。例如 90 ms 启动推理、100 ms 前拿到结果，则从未来第 2 个点开始跟踪，即 20-110 ms；如果 100 ms 时还没拿到结果并继续跟踪旧预测的 110 ms 点，则新结果到达后从未来第 3 个点开始，即 30-110 ms。
-- 新推理结果接入时，未来 delta x 会以当时最新的 `sent command` 期望位置作为起点重新累加，保证期望位置连续；已经跳过的过期 delta 不会叠加到新轨迹基准里。
-- 下一段跟踪使用第二次推理的新 200 ms 轨迹，不接着使用第一次推理剩余的后段轨迹。
+也可以一次运行：
 
-## 安全保护
+```bash
+pytest goal_inference_module2/tests robot_goal_diffusion_module3/tests
+```
 
-策略跟随链路保留并新增以下保护：
+## 数据与输出目录
 
-- URScript 端保留实际 TCP 速度上限 `tcp_speed_limit = 0.85 m/s`。
-- URScript 端检查收到的策略 `dx/dy/dz` 相邻命令速度，超过 `max_command_linear_speed = 0.8 m/s` 会停机并发送 `POLICY_DELTA_SPEED_LIMIT`。
-- URScript 端检查策略位移幅值，超过 `max_command_displacement = 0.8 m` 会停机并发送 `POLICY_DISPLACEMENT_LIMIT`。
-- Python 端在发送命令前也检查策略 `delta x` 序列速度，默认上限 `--max-policy-linear-speed 0.8`。
+```text
+goal_inference_module2/data/raw_admittance/     目标示教原始数据
+goal_inference_module2/outputs/                 Module 2 cache/checkpoints/logs/eval
+intent_diffusion_xPrediction/data/              Module 1 raw/processed/optimized 数据
+intent_diffusion_xPrediction/outputs/           Module 1 checkpoints/logs/figures/eval
+robot_goal_diffusion_module3/data/cache/        Module 3 训练缓存
+robot_goal_diffusion_module3/outputs/           Module 3 checkpoints/logs/eval/figures
+shared_autonomy_runtime/outputs/                在线 session 输出
+logs/admittance_collection/                     早期导纳采集日志
+logs/policy_following/                          旧版策略跟随日志
+```
 
-保护逻辑按越界停机处理，不对策略轨迹做压缩或平滑。
+大的 `.npz` 缓存、模型 checkpoint 和 TensorBoard event 文件通常不适合作为文档入口阅读。梳理项目时优先看 `configs/`、`scripts/`、`src/` 和模块 README。
+
+## 真实机器人运行安全
+
+真实 UR7e 运行前请确认：
+
+- 机器人 IP、端口、工作站监听地址与 Polyscope 网络配置一致。
+- URScript 文件与当前 Python 入口匹配。
+- 力传感器标定、TCP、工具重量、工作空间和急停条件已经确认。
+- `candidate_goals` 坐标处于同一个 base 坐标系。
+- 当前控制模式是否会直接向机器人发送模型策略目标。
+
+风险从低到高大致为：
+
+```text
+dry-run
+  < 导纳采集
+  < shared_autonomy_runtime Stage 1: 纯导纳控制 + 模型旁路观测
+  < policy_following_scripts: Module 1 策略目标直接跟随
+  < 未来 Module 3 / authority arbitration 闭环控制
+```
+
+运行真实机器人脚本时，优先小范围、低速、空载测试，并确保现场有人可以立即急停。
+
+## 推荐阅读顺序
+
+1. 本 README：理解项目分层和入口。
+2. `shared_autonomy_runtime/README.md`：理解当前在线系统状态。
+3. `goal_inference_module2/README.md`：理解目标推断数据和信念更新。
+4. `robot_goal_diffusion_module3/README.md`：理解目标条件机器人策略。
+5. `DIFFUSION_NETWORK_STRUCTURE.md`：查看 Module 1 网络结构检查记录。

@@ -1,0 +1,79 @@
+project:
+  name: robot_goal_diffusion_module3
+  seed: 20
+
+data:
+  raw_root: ../goal_inference_module2/data/raw_admittance
+  cache_root: data/cache
+  processed_root: data/processed
+  train_manifest: null
+  val_manifest: null
+  test_manifest: null
+  log_pattern: target_*/segment_*.txt
+  goal_file: ../goal_inference_module2/data/raw_admittance/goal_coordinates.json
+  sample_rate: 100
+  hist_len: 50
+  pred_len: 60
+  traj_dim: 3
+  stride_steps: 10
+  batch_size: 1024
+  num_workers: 0
+  split_ratios:
+    train: 0.7
+    val: 0.15
+    test: 0.15
+  time_column: time_s_ms
+  tcp_columns: [tcp_x_m, tcp_y_m, tcp_z_m]
+
+model:
+  input_mode: delta_x_goal_relative_per_timestep
+  input_dim: 6
+  tcn_feature_dim: 128
+  condition_dim: 6400
+  down_dims: [128, 256, 512]
+  diffusion_step_embed_dim: 128
+  kernel_size: 3
+  n_groups: 8
+  cond_predict_scale: true
+
+diffusion:
+  num_train_timesteps: 100
+  beta_schedule: squared_cosine
+  prediction_type: x0
+  cosine_s: 0.008
+  max_beta: 0.999
+
+normalization:
+  mode: std_only
+  eps: 1.0e-8
+
+training:
+  epochs: 200
+  optimizer: adamw
+  learning_rate: 2.0e-4
+  weight_decay: 1.0e-6
+  save_every: 10
+  device: cuda
+
+loss:
+  type: mse
+
+inference:
+  sampler: ddim
+  ddim_steps: 1
+  eta: 0.0
+
+eval:
+  batch_size: 128
+  max_batches: null
+  near_threshold_m: 0.10
+  middle_threshold_m: 0.30
+  num_visualizations: 9
+  ddim_steps: [1, 2, 5, 10]
+
+paths:
+  checkpoints: outputs/checkpoints
+  logs: outputs/logs
+  eval: outputs/eval
+  figures: outputs/figures
+

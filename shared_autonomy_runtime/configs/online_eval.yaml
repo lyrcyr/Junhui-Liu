@@ -1,0 +1,113 @@
+runtime:
+  inference_rate_hz: 20
+  sample_rate_hz: 100
+  history_steps: 50
+  run_inference_only_on_active_force: true
+  device: cuda
+
+robot:
+  robot_ip: 192.168.56.101
+  robot_port: 30002
+  listen_host: 0.0.0.0
+  listen_port: 50003
+  script: policy_following_scripts/ur7e_policy_following.script
+  send_delay_s: 0.5
+  connect_timeout_s: 30
+  return_to_initial: true
+  return_timeout_s: 20
+
+control:
+  command_rate_hz: 400.0
+  max_command_linear_speed_m_s: 1.0
+  max_command_displacement_m: 0.8
+
+admittance:
+  scale_mass: 1.5
+  scale_damping: 1.5
+  mass: [8.0, 8.0, 8.0]
+  damping: [140.0, 140.0, 140.0]
+
+module1:
+  config: intent_diffusion_xPrediction/configs/default.yaml
+  checkpoint: null
+  freeze: true
+
+module2:
+  config: goal_inference_module2/configs/goal_inference.yaml
+  checkpoint: null
+  freeze: true
+
+belief_tracker:
+  lock_enabled: true
+  initial_uniform_output: true
+  initial_uniform_requires_active_force: true
+  active_force_epsilon: 1.0e-9
+  update_mode: probability_ema
+  ema_alpha: 0.20
+  confidence_threshold: 0.80
+  margin_threshold: null
+  stable_steps: 3
+  stable_time: 0.0
+
+goal_lock:
+  confidence_threshold: 0.90
+  margin_threshold: null
+  stable_time: 0.0
+
+human_release:
+  enabled: true
+  force_threshold_N: 2.0
+  hold_time_ms: 100.0
+  require_prior_human_activity: true
+  activity_arm_force_N: 2.0
+  activity_arm_hold_ms: 100.0
+  require_valid_belief_update: true
+  tie_epsilon: 1.0e-6
+
+module3:
+  enabled: true
+  frequency_hz: 20.0
+  config: robot_goal_diffusion_module3/configs/default.yaml
+  checkpoint: robot_goal_diffusion_module3/outputs/checkpoints/best.pt
+  plan_overlap_ms: 30.0
+  plan_refresh_remaining_steps: 20
+
+authority:
+  frequency_hz: 20.0
+  robot_direction_horizon_ms: 100.0
+  lateral_weight: 0.5
+  positive_weight: 1.0
+  robot_motion_epsilon_m: 0.0001
+  disagreement_dead_N: 0.0
+  disagreement_full_N: 5.0
+
+override:
+  enabled: true
+  full_disagreement_consecutive_updates: 3
+  fresh_human_window_ms: 500.0
+
+candidate_goals:
+  coordinate_frame: base
+  goals:
+    - id: target_20260828_195610
+      position: [0.389842, -0.181493057, 0.060732]
+    - id: target_20260828_202030
+      position: [0.38646069, 0.103086897, 0.069517828]
+    - id: target_20260828_204253
+      position: [0.498292906, 0.005420219, 0.074507094]
+
+dry_run:
+  duration_s: 3.0
+  allow_synthetic_goals: true
+  synthetic_goals:
+    - id: G1
+      position: [0.45, -0.10, 0.28]
+    - id: G2
+      position: [0.35, 0.05, 0.30]
+    - id: G3
+      position: [0.25, -0.18, 0.32]
+
+paths:
+  outputs: shared_autonomy_runtime/outputs
+  logs: shared_autonomy_runtime/logs
+  figures: shared_autonomy_runtime/figures
