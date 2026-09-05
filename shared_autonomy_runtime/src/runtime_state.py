@@ -17,8 +17,9 @@ class RuntimeState(str, Enum):
 class RuntimeStateMachine:
     """Online shared-autonomy runtime state machine."""
 
-    def __init__(self, history_steps):
+    def __init__(self, history_steps, fresh_window_steps=None):
         self.history_steps = int(history_steps)
+        self.fresh_window_steps = int(fresh_window_steps) if fresh_window_steps is not None else self.history_steps
         self.state = RuntimeState.WARMUP
         self._fresh_start_count = None
 
@@ -28,7 +29,7 @@ class RuntimeStateMachine:
         if self.state == RuntimeState.FRESH_HUMAN_WINDOW:
             if self._fresh_start_count is None:
                 self._fresh_start_count = int(sample_count)
-            if int(sample_count) - self._fresh_start_count >= self.history_steps:
+            if int(sample_count) - self._fresh_start_count >= self.fresh_window_steps:
                 self.state = RuntimeState.HUMAN_GUIDED
                 self._fresh_start_count = None
         return self.state

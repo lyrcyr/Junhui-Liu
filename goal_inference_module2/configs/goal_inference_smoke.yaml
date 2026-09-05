@@ -1,5 +1,5 @@
 project:
-  name: goal_inference_v1_smoke
+  name: goal_inference_v2_smoke
   seed: 20
 
 module1:
@@ -9,7 +9,7 @@ module1:
 
 goal_data:
   raw_root: data/raw_admittance
-  cache_root: outputs/goal_dataset_cache_smoke
+  cache_root: outputs/goal_dataset_cache_v2_smoke
   train_manifest: null
   val_manifest: null
   test_manifest: null
@@ -29,21 +29,22 @@ admittance_data:
   force_definition: actual_admittance_control_force_after_deadband_smoothband
 
 goal_inference:
-  architecture: simple_trajectory_goal_v1
+  architecture: future_relative_goal_v2
   module1:
     checkpoint: null
     freeze: true
-    history_steps: 50
+    sample_interval_ms: 10
+    history_steps: 20
     feature_dim: 128
-    prediction_steps: null
+    prediction_steps: 50
   trajectory:
     num_sample_points: 10
     position_scale: 0.8
   goal:
-    use_unit_direction_only: true
+    use_unit_direction_only: false
   scorer:
-    input_dim: 33
-    hidden_dims: [64, 32]
+    input_dim: 6
+    hidden_dims: [64, 64]
   eps: 1.0e-8
   normalization:
     trajectory_position_scale: 0.8
@@ -63,8 +64,8 @@ goal_definition:
   order_is_fixed_for_v1_online: false
 
 window_sampling:
-  history_steps: 50
-  min_time_after_motion_start: 0.5
+  history_steps: 20
+  min_time_after_motion_start: 0.2
   max_progress: 0.5
   preferred_progress_range: [0.1, 0.3]
   stride_steps: 10
@@ -76,10 +77,10 @@ normalization:
   trajectory_position_scale: 0.8
 
 goal:
-  use_unit_direction_only: true
+  use_unit_direction_only: false
 
 ablation:
-  simple_v1: true
+  future_relative_v2: true
 
 train:
   device: cpu
@@ -96,6 +97,6 @@ eval:
   batch_size: 8
 
 paths:
-  checkpoints: outputs/goal_checkpoints_smoke
+  checkpoints: outputs/goal_checkpoints_v2_smoke
   logs: outputs/goal_logs_smoke
   eval: outputs/goal_eval_smoke

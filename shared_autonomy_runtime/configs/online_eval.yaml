@@ -1,7 +1,7 @@
 runtime:
   inference_rate_hz: 20
   sample_rate_hz: 100
-  history_steps: 50
+  history_steps: 20
   run_inference_only_on_active_force: true
   device: cuda
 
@@ -84,7 +84,7 @@ authority:
 override:
   enabled: true
   full_disagreement_consecutive_updates: 3
-  fresh_human_window_ms: 500.0
+  fresh_human_window_ms: 200.0
 
 candidate_goals:
   coordinate_frame: base
@@ -92,9 +92,12 @@ candidate_goals:
     - id: target_20260828_195610
       position: [0.389842, -0.181493057, 0.060732]
     - id: target_20260828_202030
-      position: [0.38646069, 0.103086897, 0.069517828]
+      position: [0.382974000,0.264868000,0.093853000]
     - id: target_20260828_204253
       position: [0.498292906, 0.005420219, 0.074507094]
+    - id: target_20260902
+      position: [0.38646069, 0.103086897, 0.069517828]
+
 
 dry_run:
   duration_s: 3.0
@@ -106,6 +109,7 @@ dry_run:
       position: [0.35, 0.05, 0.30]
     - id: G3
       position: [0.25, -0.18, 0.32]
+
 
 paths:
   outputs: shared_autonomy_runtime/outputs

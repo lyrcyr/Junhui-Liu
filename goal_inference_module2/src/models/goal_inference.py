@@ -3,41 +3,46 @@ import torch.nn as nn
 
 
 class GoalScorer(nn.Module):
-    """Shared tiny scorer applied independently to every candidate goal."""
+    """Shared temporal scorer applied independently to every candidate goal."""
 
-    def __init__(self, input_dim=33, hidden_dims=(64, 32)):
+    def __init__(self, input_dim=6, hidden_dims=(64, 64)):
         super().__init__()
         layers = []
         last_dim = int(input_dim)
         for hidden_dim in hidden_dims:
-            layers.append(nn.Linear(last_dim, int(hidden_dim)))
+            layers.append(nn.Conv1d(last_dim, int(hidden_dim), kernel_size=3, padding=1))
             layers.append(nn.GELU())
             last_dim = int(hidden_dim)
-        layers.append(nn.Linear(last_dim, 1))
-        self.net = nn.Sequential(*layers)
+        self.encoder = nn.Sequential(*layers)
+        self.head = nn.Linear(last_dim, 1)
 
-    def forward(self, scorer_input):
-        if scorer_input.ndim != 3:
-            raise ValueError(f"Expected scorer_input [B,M,C], got {scorer_input.shape}")
-        return self.net(scorer_input).squeeze(-1)
+    def forward(self, candidate_input):
+        if candidate_input.ndim != 3:
+            raise ValueError(f"Expected candidate_input [N,T,6], got {candidate_input.shape}")
+        if candidate_input.shape[-1] != 6:
+            raise ValueError(f"Expected candidate_input feature dim 6, got {candidate_input.shape[-1]}")
+        encoded = self.encoder(candidate_input.transpose(1, 2))
+        pooled = encoded.mean(dim=-1)
+        return self.head(pooled).squeeze(-1)
 
 
 class GoalInferenceNet(nn.Module):
-    """Simple V1 Module 2.
+    """Module 2 goal scorer over Module 1 predicted future motion.
 
     Inputs are intentionally limited to:
     - Module 1 denormalized future Cartesian increments: pred_delta_m [B,T_pred,3]
-    - candidate goal directions relative to current TCP: relative_goals [B,M,3]
+    - candidate goals relative to current TCP: relative_goals [B,M,3]
 
-    The network never receives Module 1 force features, absolute TCP position, goal
-    distance, or hand-crafted geometry-distance descriptors.
+    The network receives no absolute TCP or absolute goal positions. Candidate
+    features are built as [delta_k, goal_i - predicted_position_k], preserving
+    the goal-relative distance magnitude at every predicted future step.
     """
 
     def __init__(
         self,
         num_sample_points=10,
         trajectory_position_scale=0.8,
-        scorer_hidden_dims=(64, 32),
+        scorer_hidden_dims=(64, 64),
         eps=1e-8,
         **_unused_legacy_kwargs,
     ):
@@ -49,9 +54,8 @@ class GoalInferenceNet(nn.Module):
             raise ValueError("num_sample_points must be positive.")
         if self.trajectory_position_scale <= 0:
             raise ValueError("trajectory_position_scale must be positive.")
-        scorer_input_dim = self.num_sample_points * 3 + 3
         self.scorer = GoalScorer(
-            input_dim=scorer_input_dim,
+            input_dim=6,
             hidden_dims=tuple(scorer_hidden_dims),
         )
 
@@ -69,18 +73,36 @@ class GoalInferenceNet(nn.Module):
         ).round().long()
         return pred_rel_pos_m.index_select(dim=1, index=indices), indices
 
-    def trajectory_feature(self, pred_rel_pos_m):
-        sampled_traj, indices = self.sample_trajectory(pred_rel_pos_m)
-        sampled_traj_norm = sampled_traj / self.trajectory_position_scale
-        h_traj = sampled_traj_norm.reshape(sampled_traj_norm.shape[0], -1)
-        return h_traj, sampled_traj, sampled_traj_norm, indices
-
-    def goal_direction(self, relative_goals):
-        if relative_goals.ndim != 3 or relative_goals.shape[-1] != 3:
-            raise ValueError(f"Expected relative_goals [B,M,3], got {relative_goals.shape}")
-        distance = torch.linalg.norm(relative_goals, dim=-1, keepdim=True)
-        direction = relative_goals / (distance + self.eps)
-        return torch.where(distance >= self.eps, direction, torch.zeros_like(direction))
+    def build_candidate_input(self, pred_delta_m, relative_goals):
+        pred_rel_pos_m = torch.cumsum(pred_delta_m, dim=1)
+        sampled_pred_delta_m, sample_indices = self.sample_trajectory(pred_delta_m)
+        sampled_pred_rel_pos_m = pred_rel_pos_m.index_select(dim=1, index=sample_indices)
+        num_goals = int(relative_goals.shape[1])
+        goal_rel_future = (
+            relative_goals[:, :, None, :]
+            - sampled_pred_rel_pos_m[:, None, :, :]
+        )
+        pred_delta_expand = sampled_pred_delta_m[:, None, :, :].expand(
+            -1,
+            num_goals,
+            -1,
+            -1,
+        )
+        candidate_input = torch.cat(
+            [
+                pred_delta_expand,
+                goal_rel_future,
+            ],
+            dim=-1,
+        )
+        return {
+            "pred_rel_pos_m": pred_rel_pos_m,
+            "sampled_pred_delta_m": sampled_pred_delta_m,
+            "sampled_pred_rel_pos_m": sampled_pred_rel_pos_m,
+            "goal_rel_future": goal_rel_future,
+            "candidate_input": candidate_input,
+            "sample_indices": sample_indices,
+        }
 
     def forward(self, pred_delta_m, relative_goals, goal_mask=None):
         if pred_delta_m.ndim != 3 or pred_delta_m.shape[-1] != 3:
@@ -106,13 +128,11 @@ class GoalInferenceNet(nn.Module):
         model_dtype = next(self.parameters()).dtype
         relative_goals = relative_goals.to(dtype=model_dtype)
         pred_delta_m = pred_delta_m.to(device=relative_goals.device, dtype=model_dtype)
-        pred_rel_pos_m = torch.cumsum(pred_delta_m, dim=1)
-        h_traj, sampled_traj, sampled_traj_norm, sample_indices = self.trajectory_feature(pred_rel_pos_m)
-        goal_direction = self.goal_direction(relative_goals)
-
-        h_traj_per_goal = h_traj[:, None, :].expand(-1, relative_goals.shape[1], -1)
-        scorer_input = torch.cat([h_traj_per_goal, goal_direction], dim=-1)
-        logits = self.scorer(scorer_input)
+        features = self.build_candidate_input(pred_delta_m, relative_goals)
+        candidate_input = features["candidate_input"]
+        batch_size, num_goals, t_pred, feature_dim = candidate_input.shape
+        flat_candidate_input = candidate_input.reshape(batch_size * num_goals, t_pred, feature_dim)
+        logits = self.scorer(flat_candidate_input).reshape(batch_size, num_goals)
         masked_logits = logits.masked_fill(~goal_mask, torch.finfo(logits.dtype).min)
         probs = torch.softmax(masked_logits, dim=-1).masked_fill(~goal_mask, 0.0)
         probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(self.eps)
@@ -121,12 +141,12 @@ class GoalInferenceNet(nn.Module):
             "logits": logits,
             "masked_logits": masked_logits,
             "probs": probs,
-            "pred_rel_pos_m": pred_rel_pos_m,
-            "sampled_traj": sampled_traj,
-            "sampled_traj_norm": sampled_traj_norm,
-            "sample_indices": sample_indices,
-            "h_traj": h_traj,
-            "goal_direction": goal_direction,
-            "scorer_input": scorer_input,
+            "pred_rel_pos_m": features["pred_rel_pos_m"],
+            "sampled_pred_delta_m": features["sampled_pred_delta_m"],
+            "sampled_pred_rel_pos_m": features["sampled_pred_rel_pos_m"],
+            "goal_rel_future": features["goal_rel_future"],
+            "candidate_input": candidate_input,
+            "flat_candidate_input": flat_candidate_input,
+            "sample_indices": features["sample_indices"],
             "goal_mask": goal_mask,
         }

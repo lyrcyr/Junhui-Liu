@@ -78,6 +78,15 @@ def force_is_active(force, epsilon):
     return float(np.linalg.norm(force)) > float(epsilon)
 
 
+def fresh_human_window_steps(cfg):
+    runtime_cfg = cfg["runtime"]
+    sample_rate_hz = float(runtime_cfg.get("sample_rate_hz", 100.0))
+    fresh_window_ms = cfg.get("override", {}).get("fresh_human_window_ms")
+    if fresh_window_ms is None:
+        return int(runtime_cfg["history_steps"])
+    return max(1, int(round(float(fresh_window_ms) * sample_rate_hz / 1000.0)))
+
+
 def check_admittance_script_safety(script_path):
     script_path = resolve(script_path)
     text = script_path.read_text(encoding="utf-8")
@@ -96,6 +105,82 @@ def check_admittance_script_safety(script_path):
     if "RETURNING_TO_INITIAL_AFTER_" in text or "sleep(3.0)" in text:
         raise ValueError("Selected admittance URScript still contains a delayed return-to-initial sequence.")
     return script_path
+
+
+def validate_online_config(cfg):
+    runtime_cfg = cfg["runtime"]
+    module1_cfg = load_yaml(resolve(cfg["module1"]["config"]))
+    module2_cfg = load_yaml(resolve(cfg["module2"]["config"]))
+    module3_cfg = None
+    if cfg.get("module3", {}).get("enabled", False):
+        module3_cfg = load_yaml(resolve(cfg["module3"]["config"]))
+
+    module1_hist_len = int(module1_cfg["data"]["hist_len"])
+    module1_pred_len = int(module1_cfg["data"]["pred_len"])
+    module1_sample_interval_ms = float(module1_cfg["data"].get("sample_interval_ms", 10.0))
+    expected_sample_rate_hz = 1000.0 / module1_sample_interval_ms
+    runtime_sample_rate_hz = float(runtime_cfg.get("sample_rate_hz", expected_sample_rate_hz))
+    runtime_history_steps = int(runtime_cfg["history_steps"])
+    fresh_window_ms = float(cfg.get("override", {}).get("fresh_human_window_ms", 0.0))
+    expected_fresh_window_ms = module1_hist_len * module1_sample_interval_ms
+
+    mismatches = []
+    if runtime_history_steps != module1_hist_len:
+        mismatches.append(
+            f"runtime.history_steps={runtime_history_steps} but Module1 hist_len={module1_hist_len}"
+        )
+    if not math.isclose(runtime_sample_rate_hz, expected_sample_rate_hz, rel_tol=0.0, abs_tol=1.0e-6):
+        mismatches.append(
+            "runtime.sample_rate_hz="
+            f"{runtime_sample_rate_hz:g} but Module1 sample_interval_ms={module1_sample_interval_ms:g} "
+            f"implies {expected_sample_rate_hz:g} Hz"
+        )
+    if fresh_window_ms and not math.isclose(fresh_window_ms, expected_fresh_window_ms, rel_tol=0.0, abs_tol=1.0e-6):
+        mismatches.append(
+            "override.fresh_human_window_ms="
+            f"{fresh_window_ms:g} but Module1 history window is {expected_fresh_window_ms:g} ms"
+        )
+    if module3_cfg is not None:
+        module3_sample_rate_hz = float(module3_cfg["data"].get("sample_rate", runtime_sample_rate_hz))
+        module3_hist_len = int(module3_cfg["data"]["hist_len"])
+        retained_tcp_steps = runtime_history_steps * 4 + 1
+        if not math.isclose(module3_sample_rate_hz, runtime_sample_rate_hz, rel_tol=0.0, abs_tol=1.0e-6):
+            mismatches.append(
+                f"Module3 sample_rate={module3_sample_rate_hz:g} but runtime.sample_rate_hz={runtime_sample_rate_hz:g}"
+            )
+        if retained_tcp_steps < module3_hist_len + 1:
+            mismatches.append(
+                "RealtimeBuffer retains "
+                f"{retained_tcp_steps} TCP samples but Module3 needs hist_len+1={module3_hist_len + 1}"
+            )
+
+    module2_module1_cfg = module2_cfg.get("goal_inference", {}).get("module1", {})
+    module2_window_cfg = module2_cfg.get("window_sampling", {})
+    module2_checks = [
+        ("goal_inference.module1.history_steps", module2_module1_cfg.get("history_steps"), module1_hist_len),
+        ("goal_inference.module1.prediction_steps", module2_module1_cfg.get("prediction_steps"), module1_pred_len),
+        ("goal_inference.module1.sample_interval_ms", module2_module1_cfg.get("sample_interval_ms"), module1_sample_interval_ms),
+        ("window_sampling.history_steps", module2_window_cfg.get("history_steps"), module1_hist_len),
+    ]
+    for name, actual, expected in module2_checks:
+        if actual is None:
+            mismatches.append(f"module2 {name} is missing; expected {expected:g}")
+            continue
+        actual_float = float(actual)
+        expected_float = float(expected)
+        if not math.isclose(actual_float, expected_float, rel_tol=0.0, abs_tol=1.0e-6):
+            mismatches.append(f"module2 {name}={actual:g} but Module1 expects {expected:g}")
+
+    scorer_cfg = module2_cfg.get("goal_inference", {}).get("scorer", {})
+    expected_scorer_input = 6
+    scorer_input = scorer_cfg.get("input_dim")
+    if scorer_input is not None and int(scorer_input) != expected_scorer_input:
+        mismatches.append(
+            f"module2 scorer.input_dim={scorer_input} but future-relative Module2 input requires 6"
+        )
+
+    if mismatches:
+        raise ValueError("Online config parameter mismatch:\n- " + "\n- ".join(mismatches))
 
 
 class RobotAdmittanceWorker:
@@ -562,7 +647,10 @@ class Stage2Controller:
             max_linear_speed=self.max_linear_speed,
             max_displacement=self.max_displacement,
         )
-        self.state_machine = RuntimeStateMachine(cfg["runtime"]["history_steps"])
+        self.state_machine = RuntimeStateMachine(
+            cfg["runtime"]["history_steps"],
+            fresh_window_steps=fresh_human_window_steps(cfg),
+        )
         self.pipeline = InferencePipeline(cfg, dry_run=False)
         self.candidate_goals, _ = configured_candidate_goals(cfg, dry_run=False)
         self.goal_ids = [goal["id"] for goal in self.candidate_goals]
@@ -1057,7 +1145,10 @@ def inference_loop(cfg, config_path, dry_run):
         history_steps=runtime_cfg["history_steps"],
         sample_rate_hz=runtime_cfg.get("sample_rate_hz", 100.0),
     )
-    state_machine = RuntimeStateMachine(runtime_cfg["history_steps"])
+    state_machine = RuntimeStateMachine(
+        runtime_cfg["history_steps"],
+        fresh_window_steps=fresh_human_window_steps(cfg),
+    )
     stop_event = threading.Event()
     pipeline = InferencePipeline(cfg, dry_run=dry_run)
     logger = SessionLogger(
@@ -1321,6 +1412,7 @@ def main():
     args = parser.parse_args()
     cfg = load_yaml(args.config)
     try:
+        validate_online_config(cfg)
         inference_loop(cfg, args.config, args.dry_run)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)

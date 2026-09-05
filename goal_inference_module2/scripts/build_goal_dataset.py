@@ -167,6 +167,7 @@ def build_split_cache(
             "goal_ids": np.asarray(item["goal_ids"], dtype=object),
             "demo_id": np.asarray(str(item["demo_id"]), dtype=object),
             "timestamp": np.asarray(float(item["timestamp"]), dtype=np.float32),
+            "module2_input_representation": np.asarray("future_relative_goal_v2", dtype=object),
         }
         save_cached_sample(cache_root, split, index, payload)
     print(f"Cached {sample_count} {split} samples under {cache_root}/{split}")

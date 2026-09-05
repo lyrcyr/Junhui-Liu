@@ -279,7 +279,7 @@ class GoalWindowDataset(Dataset):
 
         if not self.samples:
             raise RuntimeError(
-                "No valid goal windows. V1 requires a full 500 ms history and does not "
+                "No valid goal windows. V1 requires a full configured history and does not "
                 "construct early windows with zero padding."
             )
 

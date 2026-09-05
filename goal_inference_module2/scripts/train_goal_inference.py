@@ -196,7 +196,7 @@ def main(
                     "goal_inference": model.state_dict(),
                     "optimizer": optimizer.state_dict(),
                     "config": cfg,
-                    "module": "goal_inference_simple_v1",
+                    "module": "goal_inference_future_relative_v2",
                 },
                 path,
             )

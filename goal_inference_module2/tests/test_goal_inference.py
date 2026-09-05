@@ -48,8 +48,9 @@ class GoalInferenceTests(unittest.TestCase):
         output = model(pred_delta, goals, mask)
         self.assertEqual(tuple(output["logits"].shape), (2, 5))
         self.assertEqual(tuple(output["probs"].shape), (2, 5))
-        self.assertEqual(tuple(output["sampled_traj"].shape), (2, 10, 3))
-        self.assertEqual(tuple(output["h_traj"].shape), (2, 30))
+        self.assertEqual(tuple(output["goal_rel_future"].shape), (2, 5, 10, 3))
+        self.assertEqual(tuple(output["candidate_input"].shape), (2, 5, 10, 6))
+        self.assertEqual(tuple(output["flat_candidate_input"].shape), (10, 10, 6))
         self.assertTrue(torch.all(output["probs"][0, 3:] == 0))
         self.assertTrue(torch.allclose(output["probs"].sum(dim=-1), torch.ones(2), atol=1e-6))
 
@@ -63,6 +64,14 @@ class GoalInferenceTests(unittest.TestCase):
             )
             self.assertEqual(tuple(output_m["logits"].shape), (1, goal_count))
             self.assertEqual(tuple(output_m["probs"].shape), (1, goal_count))
+
+    def test_candidate_input_shapes(self):
+        model = GoalInferenceNet(num_sample_points=4)
+        pred_delta = torch.randn(2, 8, 3)
+        goals = torch.randn(2, 3, 3)
+        features = model.build_candidate_input(pred_delta, goals)
+        self.assertEqual(tuple(features["goal_rel_future"].shape), (2, 3, 4, 3))
+        self.assertEqual(tuple(features["candidate_input"].shape), (2, 3, 4, 6))
 
     def test_dynamic_t_pred_uniform_sampling(self):
         model = GoalInferenceNet(num_sample_points=10, trajectory_position_scale=1.0)
@@ -85,21 +94,45 @@ class GoalInferenceTests(unittest.TestCase):
         output_perm = model(pred_delta, goals[:, perm], mask[:, perm])
         self.assertTrue(torch.allclose(output_perm["logits"], output["logits"][:, perm], atol=1e-6))
 
-    def test_goal_distance_is_not_a_scorer_input(self):
-        torch.manual_seed(2)
-        model = GoalInferenceNet()
+    def test_goal_distance_is_preserved_in_candidate_input(self):
+        model = GoalInferenceNet(num_sample_points=3)
         model.eval()
-        pred_delta = torch.randn(1, 60, 3) * 0.001
-        goals = torch.tensor([[[1.0, 0.0, 0.0], [10.0, 0.0, 0.0]]])
+        pred_delta = torch.zeros(1, 5, 3)
+        goals = torch.tensor([[[0.1, 0.0, 0.0], [1.0, 0.0, 0.0]]])
         output = model(pred_delta, goals)
-        self.assertTrue(torch.allclose(output["goal_direction"][0, 0], output["goal_direction"][0, 1], atol=1e-6))
-        self.assertTrue(torch.allclose(output["logits"][0, 0], output["logits"][0, 1], atol=1e-6))
+        goal_features = output["candidate_input"][0, :, :, 3:]
+        self.assertTrue(torch.allclose(goal_features[0], torch.full((3, 3), 0.0).index_fill(1, torch.tensor([0]), 0.1)))
+        self.assertTrue(torch.allclose(goal_features[1], torch.full((3, 3), 0.0).index_fill(1, torch.tensor([0]), 1.0)))
+        self.assertFalse(torch.allclose(goal_features[0], goal_features[1], atol=1e-6))
+
+    def test_future_relative_goal_feature_matches_cumsum_delta(self):
+        model = GoalInferenceNet(num_sample_points=4)
+        pred_delta = torch.tensor(
+            [[[0.1, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.3], [0.1, 0.1, 0.1]]]
+        )
+        goals = torch.tensor([[[1.0, 1.0, 1.0], [2.0, 0.0, 0.0]]])
+        output = model(pred_delta, goals)
+        expected = goals[:, :, None, :] - torch.cumsum(pred_delta, dim=1)[:, None, :, :]
+        self.assertTrue(torch.allclose(output["goal_rel_future"], expected, atol=1e-6))
+        self.assertTrue(torch.allclose(output["candidate_input"][:, :, :, :3], pred_delta[:, None, :, :].expand(-1, 2, -1, -1)))
+
+    def test_translation_invariance_of_module2_input(self):
+        model = GoalInferenceNet(num_sample_points=5)
+        pred_delta = torch.randn(1, 5, 3) * 0.01
+        current_tcp = torch.tensor([[0.4, -0.2, 0.1]])
+        goals_abs = torch.tensor([[[0.5, 0.0, 0.1], [1.0, -0.2, 0.3]]])
+        shift = torch.tensor([[[-3.0, 2.0, 0.5]]])
+        relative_goals = goals_abs - current_tcp[:, None, :]
+        shifted_relative_goals = (goals_abs + shift) - (current_tcp + shift.squeeze(1))[:, None, :]
+        original = model.build_candidate_input(pred_delta, relative_goals)["candidate_input"]
+        shifted = model.build_candidate_input(pred_delta, shifted_relative_goals)["candidate_input"]
+        self.assertTrue(torch.allclose(original, shifted, atol=1e-6))
 
     def test_zero_distance_goal_is_stable(self):
         model = GoalInferenceNet()
         output = model(torch.zeros(1, 60, 3), torch.zeros(1, 2, 3))
-        self.assertFalse(torch.isnan(output["goal_direction"]).any())
-        self.assertTrue(torch.all(output["goal_direction"] == 0))
+        self.assertFalse(torch.isnan(output["candidate_input"]).any())
+        self.assertTrue(torch.all(output["goal_rel_future"] == 0))
 
     def test_padding_collate(self):
         batch = [
